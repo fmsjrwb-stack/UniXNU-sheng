@@ -96,7 +96,10 @@ PROTOTYPES = {
     # Slot 366: swap_wait_gated calls it (this only, result logged) after a swap waited 5 s, then cancels its own queue (slot 367).
     'cancelSwapsAfterTimeout': 'bool cancelSwapsAfterTimeout()',
     # Slot 316 initializes optional family state and returns void; x0 is not an IOSurface result.
-    'create_default_fb_surface': 'void create_default_fb_surface()'}
+    'create_default_fb_surface': 'void create_default_fb_surface()',
+    # Slot 367 (macOS 26C5035r) / 263 (iPadOS 24A446): IOMobileFramebuffer::protection_bits() (div 0x3ede)
+    # feeds IOMobileFramebufferGetProtectionOptions (selector 82); returning 0 prevents protected IOSurfaces.
+    'protectionBits': 'uint64_t protectionBits()'}
 # A macOS fixture carries its own prototypes (the reference labels plus the family hooks it implements).
 PROTOTYPES = abi.get('prototypes', PROTOTYPES)
 by_slot = {slot: name for name, slot in abi['methods'].items()}
@@ -116,6 +119,7 @@ MACOS_CONSTANTS = ('#define NATIVE_LEGACY_MACOS 1\n'
     f"static constexpr unsigned kLegacySwapInfoTime={D.get('swap_info_time', 0)},kLegacySwapInfoHeld={D.get('swap_info_held', 0)};\n"
     f"static constexpr unsigned kNotifyAsyncReference={N.get('async_reference', 0)},kNotifyMask={N.get('mask', 0)},kNotifyLastTime={N.get('last_time', 0)};\n"
     ) if MACOS else ''
+PROTECTION_DEFINE = '#define NATIVE_LEGACY_PROTECTION_BITS 1\n' if 'protectionBits' in abi['methods'] else ''
 header = f'''// SPDX-License-Identifier: BSD-2-Clause-Patent
 // Opaque ABI storage for the original iPadOS 27 (24A446) class, generated from {ABI_PATH.name}. Each original slot is declared
 // under a name whose pointer-authentication discriminator is the original slot's diversity (the names below), so original
@@ -131,7 +135,7 @@ static constexpr unsigned kRequestRect0={R['rect0']},kRequestRect1={R['rect1']},
 #define NATIVE_LEGACY_LEAVES(LEAF) {leaves}
 #define NATIVE_LEGACY_DEFAULT_SURFACE 1
 #define NATIVE_LEGACY_CANCEL_SWAPS 1
-{MACOS_CONSTANTS}static constexpr unsigned kLegacyDefaultSurface={D['default_surface']};
+{PROTECTION_DEFINE}{MACOS_CONSTANTS}static constexpr unsigned kLegacyDefaultSurface={D['default_surface']};
 {''.join(renames)}class IOMobileFramebufferLegacy : public IOService {{
  OSDeclareAbstractStructors(IOMobileFramebufferLegacy)
  unsigned char originalPrivate[{abi['instance_size']}-sizeof(IOService)];
@@ -251,7 +255,8 @@ require(all(compiled) and vtable + 16 + len(slots) * 8 not in entries, f'Exact o
 for i, (name, word) in enumerate(compiled):
     require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == slots[i][1],
             f'Slot {i} ({name}) signed with IA, address diversity and the original diversity {slots[i][1]:#x}')
-family = range(*(int(x, 16) for x in abi['family_text'])) if 'family_text' in abi else range(0xfffffe000a27c000, 0xfffffe000a29a000)
+legacy_family = range(*(int(x, 16) for x in abi['family_text'])) if 'family_text' in abi else range(0xfffffe000a27c000, 0xfffffe000a29a000)
+family = legacy_family
 bindings = {name: int(va, 16) + slide for name, va in abi['bindings'].items()}
 owned, native = [], []
 for i, (name, _) in enumerate(compiled):
@@ -571,12 +576,12 @@ dpu9_extra = ('-I', str(ROOT / 'drivers/GopFramebuffer'), '-I', str(ROOT / 'kits
 for stem, extra in [('CpuFreqProbe', ()), ('ThermalProbe', ()), ('BoardClock', ()), ('GpuMemoryPool', ()), ('WifiProbe', ('-I', str(WIFI / 'include'))),
                     ('WifiAwdl', ('-I', str(WIFI / 'include'))),
                     ('BluetoothProbe', ('-I', str(BLUETOOTH / 'include'), '-I', str(ROOT / 'kits/Sm8550Platform'))),
-                    ('AdspProbe', ()), ('AudioProbe', audio_extra),
+                    ('AdspProbe', ()), ('ShengFastRpc', ('-Oz',)), ('AudioProbe', audio_extra),
                     ('BacklightProbe', ()), ('DisplayTimingProbe', ()), ('ShengDisplayStandby', ()), ('ShengPanelPower', ()),
-                    ('ShengDpu9Backend', dpu9_extra),
+                    ('ShengDpu9Backend', dpu9_extra), ('ShengDp', ('-Oz',)),
                     ('BatteryProbe', ()), ('KeyboardProbe', ()),
                     *((('QcomDevAuth', ()),) if USE_UPSTREAM_QCOM_DEVAUTH else ()),
-                    ('ShengPowerPolicy', ()), ('ShengSleep', ()), ('ShengLed', ()), ('FingerprintProbe', ()),
+                    ('ShengPowerPolicy', ()), ('ShengSleep', ()), ('ShengLed', ()), ('FingerprintProbe', ('-Oz',)),
                     # The keyboard cover's token from the devauth application in QTEE (keyboard=1, keyboard-auth): macOS builds only
                     # (on iPadOS 27 the cover still locks after 7 requests), with its three C layers below.
                     *([('ShengDevauthProbe', ())] if (MACOS and not USE_UPSTREAM_QCOM_DEVAUTH) else []),
@@ -605,9 +610,11 @@ if USE_NATIVE_IOA2_AUDIO:
     run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', IOA2 / 'abi/ios27-24A446/IOAudio2Bindings.S', '-o', IOA2_OUT / 'IOAudio2Bindings.o'])
     board_objects += [IOA2_OUT / 'NativeIOA2Core.o', IOA2_OUT / 'NativeIOA2Audio.late.o', IOA2_OUT / 'IOAudio2Bindings.o']
     print('Audio: pure-kernel NativeIOA2Audio bound for iPadOS 27 (24A446)')
-for stem in ('QcomMdt', 'FatVolume', 'QcomQrtr', 'ShengQrtr', 'QcomSmem', 'QcomSmp2p', 'QcomGlink', 'QcomQmp', 'QcomRpmh', 'ShengBattmgr', 'ShengChargeAuth',
+for stem in ('QcomMdt', 'FatVolume', 'QcomQrtr', 'ShengQrtr', 'ShengAls', 'ShengTftp', 'QcomSmem', 'QcomSmp2p', 'QcomGlink', 'QcomQmp', 'QcomRpmh', 'ShengBattmgr', 'ShengChargeAuth',
              'ShengGpr', 'ShengAudioReach', 'ShengCs35l43', 'ShengCs35Halo', 'MhiBoot', 'GeniI2c', 'Wn8030', 'ShengScm') + (('QcomTeeMsg', 'ShengRpmb', 'ShengDevauth') if MACOS else ('LegacyDisplaySupport27',)):
-    compile_c(KITS / (stem + '.c'), board_dir / (stem + '.o'))
+    # Cold graph/DSP-init builders shrink dramatically under -Oz (~19.6 KiB saved in __PRELINK_TEXT).
+    c_extra = ('-Oz',) if stem in ('ShengAudioReach', 'ShengCs35Halo', 'ShengAls', 'ShengTftp') else ()
+    compile_c(KITS / (stem + '.c'), board_dir / (stem + '.o'), extra=c_extra)
     board_objects.append(board_dir / (stem + '.o'))
 # Local stock tuning is consumed by this existing board builder, never by a
 # second packager. An absent manifest emits an explicit empty descriptor.
@@ -825,6 +832,31 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--global
 input_objects += [IRIS_OUT / 'VideoProbe.o', IRIS_OUT / 'VideoToolboxProbe.o', IRIS_OUT / 'IrisMedia.o', IRIS_OUT / 'VtHost.o',
                   IRIS_OUT / 'VtParavirt.late.o']
 print('Video: the iris decoder device and the VideoToolbox host')
+CAM = Path(os.environ.get('QCOM_CAMERA_DIR') or
+           (ROOT / 'drivers/QcomCamera' if (ROOT / 'drivers/QcomCamera').is_dir() else DEVICE / 'drivers/QcomCamera'))
+HAS_UVC = False
+if (CAM / 'include/QcomCamPipeline.h').exists() and (CAM / 'kernel/QcomCameraDarwin.cpp').exists():
+    CAM_OUT = board_dir / 'qcom-camera'
+    CAM_OUT.mkdir(parents=True, exist_ok=True)
+    input_objects += [Path(line.split(' ', 1)[1]) for line in run(['python3', DEVICE / 'scripts/build-qcom-camera.py', CAM, CAM_OUT / 'c',
+        '--tree', ROOT], text=True).splitlines() if line.startswith('OBJ ')]
+    cam_flags = ('-I', str(CAM / 'include'), '-I', str(CAM / 'kernel'), '-Oz')
+    compile_cpp(CAM / 'kernel/QcomCameraDarwin.cpp', CAM_OUT / 'QcomCameraDarwin.o', cam_flags)
+    compile_cpp(KITS / 'CameraProbe.cpp', CAM_OUT / 'CameraProbe.o', cam_flags)
+    input_objects += [CAM_OUT / 'QcomCameraDarwin.o', CAM_OUT / 'CameraProbe.o']
+    if MACOS and BUILD == '26C5035r' and (DEVICE / 'package/ShengVirtualUvc.cpp').exists():
+        import importlib.util
+        uvc_spec = importlib.util.spec_from_file_location('build_sheng_uvc', DEVICE / 'scripts/build-sheng-uvc.py')
+        uvc_mod = importlib.util.module_from_spec(uvc_spec)
+        uvc_spec.loader.exec_module(uvc_mod)
+        input_objects += uvc_mod.build_virtual_uvc(
+            DEVICE, ROOT, CAM, abi['kernelcache_sha256'], compile_cpp,
+            TRIPLE, sdk, llvm, slide, object_symbols, object_vtable, discriminator, require
+        )
+        HAS_UVC = True
+        print('Camera: SM8550 Titan 780 CAMSS + pure-kernel Virtual UVC 1.1 (default on; cam=0 disables)')
+    else:
+        print('Camera: SM8550 Titan 780 CAMSS dual-camera driver (gated by cam=1)')
 print(f'USB: {len(usb_bindings)} original bindings, {usb_vt} and {xhci_vt} match the original diversities')
 # macOS: the board's Ethernet controller en0 (ShengEthernet.cpp), an IOEthernetController of the original IONetworkingFamily compiled with
 # the macOS SDK's public family headers (after the kernel's own, so only IOKit/network comes from there). Its vtable must be the
@@ -968,6 +1000,40 @@ if MACOS:
     input_objects += [aes_late, AES_OUT / 'aes-bindings.o', AES_OUT / 'aes-addresses.o', AES_OUT / 'SoftwareAesProbe.o',
                       AES_OUT / 'FairPlayIdentity.o']
     print(f'AES: {len(aes_used)} original bindings, {aes_vt} matches the original {len(aes_slots)} diversities')
+    # macOS: external USB-C DP IOMobileFramebufferLegacy subclass (/arm-io/dispext0, gated behind boot-arg dp=3).
+    # Shares OriginalLegacyFramebufferABI.h and original-bindings.o with NativeLegacyDisplay; verify exact PAC vtable match.
+    ext_obj = OUT / 'ShengExternalDisplay.o'
+    compile_cpp(KITS / 'ShengExternalDisplay.cpp', ext_obj,
+                ('-Oz', '-I', str(OUT), '-I', str(ROOT / 'drivers/GopFramebuffer'), '-I', str(KITS)))
+    ext_raw = ext_obj.read_bytes()
+    ext_found = object_symbols(ext_raw)
+    ext_vt = '__ZTV20ShengExternalDisplay'
+    ext_own = ('__ZN20ShengExternalDisplay', '__ZNK20ShengExternalDisplay')
+    ext_entries = object_vtable(ext_raw, ext_found, ext_vt, len(slots) + 1)
+    require(all(ext_entries[:len(slots)]) and not ext_entries[len(slots)],
+            f'{ext_vt}: exact {len(slots)}-entry IOMobileFramebufferLegacy vtable')
+    ext_owned = []
+    for i, (name, word) in enumerate(ext_entries[:len(slots)]):
+        require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == slots[i][1],
+                f'{ext_vt} slot {i} ({name}) signed with IA, address diversity and original diversity {slots[i][1]:#x}')
+        if name.startswith(ext_own):
+            ext_owned.append(i)
+        elif '25IOMobileFramebufferLegacy' in name:
+            require(i not in pure, f'{ext_vt}: unresolved abstract target at slot {i}')
+            require(bindings.get(name) == slots[i][0] + slide,
+                    f'{ext_vt} slot {i} ({name}) bound in original-bindings.S')
+        else:
+            require(i < BASE and slots[i][0] not in legacy_family,
+                    f'{ext_vt} slot {i} ({name}) inherited unchanged by original family')
+    require(pure <= set(ext_owned), f'{ext_vt}: every original abstract slot is implemented')
+    ext_undef = {n for n, _, k in ext_found if k == 1 and 'IOMobileFramebufferLegacy' in n}
+    require(ext_undef <= set(bindings),
+            f'{ext_vt}: every original-class import is bound: ' + ', '.join(sorted(ext_undef - set(bindings))))
+    ext_late = OUT / 'ShengExternalDisplay.late.o'
+    run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+         '--globalize-symbol=__GLOBAL__sub_I_ShengExternalDisplay.cpp', ext_obj, ext_late])
+    input_objects.append(ext_late)
+    print(f'ExternalDisplay: {len(ext_owned)} owned, {ext_vt} matches all {len(slots)} original diversities')
 print(f'Board drivers: {len(board_objects)} objects')
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
@@ -986,7 +1052,7 @@ sources = [ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp', ROOT / 'driv
 sources += [KITS / name for name in ('CpuFreqProbe.cpp', 'CpuFreqSnapshot.h', 'ThermalPolicy.h', 'ThermalProbe.h', 'ThermalProbe.cpp', 'ThermalLevel.h', 'ThermalLevel.cpp', 'GpuPowerProbe.cpp', 'GpuDcvsPolicy.h', 'GpuIfpc.h', 'GpuLlcc.h')]
 sources += [KITS / name for name in ('BluetoothProbe.cpp', 'BluetoothFirmware.h', 'BluetoothHciTrace.h', 'WcnPower.h')]
 sources += [KITS / name for name in ('AudioProbe.cpp', 'ShengAudioReach.c', 'ShengAudioReach.h', 'ShengGpr.c', 'ShengGpr.h',
-            'ShengAudioStream.h', 'ShengAudioOob.h', 'ShengCs35l43.c', 'ShengCs35l43.h',
+            'ShengAudioStream.h', 'ShengAudioOob.h', 'ShengCs35l43.c', 'ShengCs35l43.h', 'ShengStockFallbackEq.h',
             'ShengCs35Halo.c', 'ShengCs35Halo.h', 'ShengStockAudio.h')]
 if USE_NATIVE_IOA2_AUDIO:
     sources += [IOA2 / 'include/NativeIOA2Audio.h', IOA2 / 'include/NativeIOA2Core.h', IOA2 / 'include/OriginalIOAudio2ABI.h',
@@ -1000,12 +1066,24 @@ sources += [ROOT / 'kits/Sm8550Platform' / name for name in ('Sm8550GeniUart.h',
             'dpu/Sm8550Dpu9Catalog.h', 'dpu/Sm8550Dpu9Planes.h', 'dpu/Sm8550Dpu9Color.h', 'dpu/Sm8550Dpu9Sync.h')]
 sources += [KITS / 'VideoProbe.cpp', KITS / 'VideoToolboxProbe.cpp', ROOT / 'scripts/build-qcom-iris.py', IRIS / 'tools/source-lock.json',
             ROOT / 'kits/Sm8550Platform/Sm8550VideoCc.c', ROOT / 'kits/Sm8550Platform/Sm8550AppsSmmu.c']
+if (CAM / 'include/QcomCamPipeline.h').exists() and (CAM / 'kernel/QcomCameraDarwin.cpp').exists():
+    sources += [KITS / 'CameraProbe.cpp', DEVICE / 'scripts/build-qcom-camera.py']
+    if HAS_UVC:
+        sources += [DEVICE / 'package/ShengVirtualUvc.cpp', DEVICE / 'package/ShengUvcProto.h',
+                    DEVICE / 'scripts/build-sheng-uvc.py', DEVICE / 'scripts/usb-uvc-26C5035r.json']
+    sources += [Path(name) for name in json.loads((board_dir / 'qcom-camera/c/report.json').read_text())['source']]
+    for directory in ('include', 'kernel', 'src'):
+        sources += sorted((CAM / directory).rglob('*.h')) + sorted((CAM / directory).glob('*.cpp'))
 sources += [Path(name) for name in json.loads((IRIS_OUT / 'c/report.json').read_text())['source']]
 for directory in ('include', 'kernel', 'src', 'shim'):
     sources += sorted((IRIS / directory).rglob('*.h')) + sorted((IRIS / directory).glob('*.cpp'))
 sources += [KITS / name for name in ('SmmuBypass.h', 'AppsSmmuLock.h', 'UsbProbe.cpp', 'AppleARMBacklight.cpp',
             'ShengDisplayStandby.cpp', 'ShengDisplayStandby.h', 'ShengPanelPower.cpp', 'ShengPanelPower.h',
-            'ShengDscPps.h', 'ShengDpu9Backend.cpp', 'ShengBattery.cpp', 'ShengBattmgr.c')]
+            'ShengDscPps.h', 'ShengDpu9Backend.cpp', 'ShengDp.cpp', 'ShengDp.h', 'ShengDpCore.h', 'ShengQmpDpTables.h',
+            'ShengBattery.cpp', 'ShengBattmgr.c',
+            'QcomQrtr.h', 'QcomQrtr.c', 'ShengQrtr.c', 'QcomQshPb.h', 'QcomQshAls.h', 'ShengAls.c',
+            'QcomTftpQrtr.h', 'ShengTftp.c', 'QcomFastrpcProto.h', 'QcomFastrpcListener.h',
+            'ShengSensorsVfs.h', 'ShengSensorsRegistryData.h', 'ShengFastRpc.cpp')]
 sources += [KITS / name for name in ('ShengAudioService.cpp', 'ShengAudioAbi.h', 'ShengAudioClient.h', 'ShengSpeakerEffects.h')]
 # The secure world call lock of AdspProbe, VideoProbe, GpuPowerProbe and ShengDevauthProbe.
 sources += [KITS / name for name in ('ShengScm.c', 'ShengScm.h')]
@@ -1024,6 +1102,7 @@ if MACOS:
                                              'ShengDevauth.c', 'ShengDevauth.h')]
     sources += [ROOT / 'drivers/SoftwareAES/NativeAES.cpp', ROOT / 'drivers/SoftwareAES/OriginalAESABI.h',
                 KITS / 'SoftwareAesProbe.cpp', KITS / 'FairPlayIdentity.cpp', KITS / 'FairPlayIdentity.h',
+                KITS / 'ShengExternalDisplay.cpp',
                 Path(__file__).resolve().with_name(f'software-aes-{BUILD}.json')]
 if keyboard_firmware is not None:
     sources += [keyboard_firmware]

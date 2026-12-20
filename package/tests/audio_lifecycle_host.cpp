@@ -10,6 +10,7 @@
 #include "ShengCs35l43.h"
 #include "ShengStockAudio.h"
 #include "ShengCs35Halo.h"
+#include "ShengStockFallbackEq.h"
 #include "ShengAudioOob.h"
 #include "ShengAudioAbi.h"
 static unsigned checks;
@@ -68,9 +69,11 @@ static struct {
     uint32_t recoveryAttempts,inputRecoveryAttempts,micGraphMask;
     uint64_t next,done,first,capNext,capDone,capPos,outputProgress,inputProgress,outputRetry,inputRetry,ampProgress;
     uint32_t inFlight,capInFlight;
+    uint32_t periodFrames,periodBytes,capBytes,inFlightMax;
     ArStream playback,capture;
     ArOobLease configuration;
     Cs35HaloRuntime ampRuntime[CS35_AMPS];
+    ShengFbEqState legacyEq;
 } gAudio;
 static ShengStockAudio descriptor;
 #define native_stock_audio descriptor
@@ -184,6 +187,7 @@ static void reset(bool stock=false){
     native_audio_stats[6]=63;gAudio.up=1;gAudio.handle=7;gAudio.captureHandle=9;gAudio.dspAddr=0x1d0000000ULL;
     gAudio.bufferVa=dma;gAudio.out=playbackRing;gAudio.in=captureRing;gAudio.ctl=&control;gAudio.micReady=true;gAudio.micHardwareReady=true;gAudio.micGraphMask=3;
     gAudio.ampReset=1;gAudio.serving=1;clockMs=100;commands.clear();sends.clear();events.clear();
+    gAudio.periodFrames=kPeriodFrames;gAudio.periodBytes=kPeriodBytes;gAudio.capBytes=kCapBytes;gAudio.inFlightMax=kInFlight;
     ampCalls=ampDown=statusReads=loads=starts=plays=outputs=mutes=pauses=health=shutdowns=stockCalls=0;
     ampFailure=loadFailure=phaseFailure=shutdownFailure=commandFailure=sendFailure=stockFailure=-1;exchangeFailure=policyFault=0;
     autoProgress=injectLate=dropDsp=seedUserRing=gpioFailure=busFailure=identityFailure=false;gpioValue=2;

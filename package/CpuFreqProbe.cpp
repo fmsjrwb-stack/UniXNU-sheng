@@ -72,7 +72,7 @@ volatile uint32_t native_cpufreq_ramp[9];
 struct native_cpufreq_rec {uint64_t abs; uint16_t vote_mhz[3], state_mhz[3], busy_pm[3]; uint16_t flags; uint32_t reserved;};
 struct native_cpufreq_rec *native_cpufreq_ring;
 volatile uint32_t native_cpufreq_count;
-volatile uint32_t sheng_bright_save = 1u;
+volatile uint32_t sheng_bright_save = 0u;
 extern volatile uint32_t native_adreno_method_stats[22][4] __attribute__((weak_import));
 uint32_t native_adreno_submit_count(void) __attribute__((weak_import));
 extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));
@@ -83,6 +83,7 @@ extern volatile int32_t native_thermal_now[8] __attribute__((weak_import));
 extern volatile uint32_t native_thermal_lmh[3][8] __attribute__((weak_import));
 extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
 extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
+extern volatile uint32_t native_external_display_active __attribute__((weak_import));
 extern volatile uint32_t sheng_thermal_pressure_level __attribute__((weak_import));
 extern volatile uint32_t sheng_sched_low_power __attribute__((weak_import));
 extern volatile uint32_t sheng_gpu_busy_pm __attribute__((weak_import));
@@ -238,7 +239,11 @@ uint32_t readPowerMode() {
     return sheng_power_read_mode();
 }
 uint32_t readPanelOff() {
-    return (&native_legacy_panel_off && __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0) ? 1u : 0u;
+    const uint32_t internalOff =
+        (&native_legacy_panel_off && __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0) ? 1u : 0u;
+    const uint32_t extActive =
+        (&native_external_display_active && __atomic_load_n(&native_external_display_active, __ATOMIC_ACQUIRE) != 0) ? 1u : 0u;
+    return (internalOff && !extActive) ? 1u : 0u;
 }
 uint32_t readThermalLevel() {
     return &sheng_thermal_pressure_level ? __atomic_load_n(&sheng_thermal_pressure_level, __ATOMIC_ACQUIRE) : 0u;
@@ -326,6 +331,9 @@ struct MemBcmState {
     unsigned inFlightCmds;
     uint32_t pendingTier, pendingMc0, pendingSh0, pendingAcv;
     uint32_t tier, mc0Vote, sh0Vote, acvVote, sends;
+    // For the mem_bcm line: the tier the load last asked for, the cap it met, the windows in which the cap won, and the votes that
+    // did not complete in time or could not be sent.
+    uint32_t wantTier, capTier, clamps, fails;
 };
 MemBcmState gMemBcm;
 
@@ -340,6 +348,7 @@ struct L3Snapshot {
 };
 struct MemBcmSnapshot {
     uint32_t enabled, ready, tier, mc0Vote, sh0Vote, acvVote, mc0Unit, sh0Unit, sends;
+    uint32_t wantTier, capTier, clamps, fails;
 };
 struct CpuSnapshot {
     uint64_t sequence, sampleNs, intervalNs;
@@ -468,6 +477,10 @@ void snapshotMemBcm() {
     s.mc0Unit = gMemBcm.mc0.unit;
     s.sh0Unit = gMemBcm.sh0.unit;
     s.sends = gMemBcm.sends;
+    s.wantTier = gMemBcm.wantTier;
+    s.capTier = gMemBcm.capTier;
+    s.clamps = gMemBcm.clamps;
+    s.fails = gMemBcm.fails;
 }
 
 uint32_t mmioLe32(uintptr_t base, size_t off) {
@@ -583,7 +596,7 @@ void reclaimMemBcmInFlight() {
     sm8550_apps_smmu_unlock();
 }
 
-bool applyMemBcmTier(uint32_t tier) {
+bool sendMemBcmTier(uint32_t tier) {
     if (!gMemBcm.ready || !gMemBcm.rscVa || tier > 2) return false;
     if (!sm8550_apps_smmu_lock || !sm8550_apps_smmu_unlock) return false;
     reclaimMemBcmInFlight();
@@ -658,6 +671,12 @@ bool applyMemBcmTier(uint32_t tier) {
     if (!done) return false;
     reclaimMemBcmInFlight();
     return true;
+}
+
+bool applyMemBcmTier(uint32_t tier) {
+    if (sendMemBcmTier(tier)) return true;
+    ++gMemBcm.fails;
+    return false;
 }
 
 uint8_t levelIndex(const Levels &l, unsigned at) {return at < l.count ? l.index[at] : l.boostIndex;}
@@ -1442,11 +1461,16 @@ void governorThread(void *, wait_result_t) {
                 ? sheng_mem_bcm_effective_max_tier(
                       &memBcmCapSt, !gThermalLegacy ? 1 : 0, renderFraming ? 1 : 0, gpuBusyPm,
                       (gGameKneeEnabled && gameKneeActive) ? 1 : 0, pHotMc, gMemThermalActive,
-                      liveThermLevel, policy.mem_bcm_max_tier)
+                      effPressure, policy.mem_bcm_max_tier)
                 : sheng_game_knee_mem_bcm_max_tier(
                       (!gThermalLegacy && gGameKneeEnabled) ? 1 : 0, gameKneeActive ? 1 : 0,
                       policy.mem_bcm_max_tier);
-            if (wantTier > maxMemTier) wantTier = maxMemTier;
+            gMemBcm.wantTier = wantTier;
+            gMemBcm.capTier = maxMemTier;
+            if (wantTier > maxMemTier) {
+                wantTier = maxMemTier;
+                ++gMemBcm.clamps;
+            }
             if (wantTier > memTier) {
                 memDownNs = 0;
                 if (applyMemBcmTier(wantTier)) memTier = wantTier;
@@ -1503,7 +1527,7 @@ extern "C" size_t sheng_cpufreq_snapshot_text(char *out, size_t capacity) {
     static const char kFmtL3[] CF_RO_CONST =
         "l3 mapped=%u enabled=%u vote_khz=%u vote_valid=%u lut_min_khz=%u lut_max_khz=%u\n";
     static const char kFmtMem[] CF_RO_CONST =
-        "mem_bcm enabled=%u ready=%u tier=%u mc0_vote=%u sh0_vote=%u acv_vote=%u mc0_unit=%u sh0_unit=%u sends=%u\n";
+        "mem_bcm enabled=%u ready=%u tier=%u mc0_vote=%u sh0_vote=%u acv_vote=%u mc0_unit=%u sh0_unit=%u sends=%u want=%u cap=%u clamps=%u fails=%u\n";
     static const char kFmtBusy[] CF_RO_CONST =
         "cpu_busy_pm=%u,%u,%u,%u,%u,%u,%u,%u\n";
     static const char kCpus0[] CF_RO_CONST = "0-2", kCpus1[] CF_RO_CONST = "3-6", kCpus2[] CF_RO_CONST = "7";
@@ -1523,7 +1547,7 @@ extern "C" size_t sheng_cpufreq_snapshot_text(char *out, size_t capacity) {
         s.l3.mapped, s.l3.enabled, s.l3.voteKHz, s.l3.voteValid, s.l3.lutMinKHz, s.l3.lutMaxKHz);
     if (n < capacity) n += (size_t)snprintf(out + n, capacity - n, kFmtMem,
         s.memBcm.enabled, s.memBcm.ready, s.memBcm.tier, s.memBcm.mc0Vote, s.memBcm.sh0Vote, s.memBcm.acvVote,
-        s.memBcm.mc0Unit, s.memBcm.sh0Unit, s.memBcm.sends);
+        s.memBcm.mc0Unit, s.memBcm.sh0Unit, s.memBcm.sends, s.memBcm.wantTier, s.memBcm.capTier, s.memBcm.clamps, s.memBcm.fails);
     if (n < capacity) n += (size_t)snprintf(out + n, capacity - n, kFmtBusy,
         s.cpuBusyPm[0], s.cpuBusyPm[1], s.cpuBusyPm[2], s.cpuBusyPm[3],
         s.cpuBusyPm[4], s.cpuBusyPm[5], s.cpuBusyPm[6], s.cpuBusyPm[7]);

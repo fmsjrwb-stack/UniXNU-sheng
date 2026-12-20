@@ -63,6 +63,7 @@ typedef struct {
 typedef struct {
     unsigned down;
     bool cooling;
+    uint8_t warm_cap;
 } ShengGpuDcvsState;
 
 typedef struct {
@@ -254,19 +255,13 @@ static inline ShengGpuDcvsDecision sheng_gpu_dcvs_decide(
     const unsigned tfloor = (cfg->thermal_floor >= 1u && cfg->thermal_floor <= cfg->floor) ? cfg->thermal_floor : cfg->floor;
     const bool display_bound = cfg->display_wake && in->active && in->disp_age_ns <= cfg->display_bound_ns;
 
-    if (in->sum_busy * 100ull >= in->sum_ns * 45ull || in->run_ns >= 50000000ull || display_bound) {
-        if (display_bound && in->sum_busy * 100ull < in->sum_ns * 45ull && in->cur < top)
+    if (in->sum_busy * 100ull >= in->sum_ns * 85ull || in->run_ns >= 50000000ull || display_bound) {
+        if (display_bound && in->sum_busy * 100ull < in->sum_ns * 85ull && in->cur < top)
             out.display_boosted = true;
         out.want = top;
         out.reason = 1u;
-    } else if (in->sum_busy * 100ull >= in->sum_ns * 25ull && in->cur < top) {
-        const unsigned stepped = in->cur + 2u <= top ? in->cur + 2u : top;
-        const unsigned by_need = sheng_gpu_level_for(in->need_mhz * 12ull / 10ull);
-        out.want = by_need > stepped ? by_need : stepped;
-        if (out.want > top) out.want = top;
-        out.reason = 2u;
-    } else if (sheng_gpu_level_for(in->need_mhz * 12ull / 10ull) > in->cur) {
-        out.want = sheng_gpu_level_for(in->need_mhz * 12ull / 10ull);
+    } else if (sheng_gpu_level_for(in->need_mhz * 11ull / 10ull) > in->cur) {
+        out.want = sheng_gpu_level_for(in->need_mhz * 11ull / 10ull);
         if (out.want > top) out.want = top;
         out.reason = 2u;
     } else if (in->span_active) {
@@ -275,7 +270,7 @@ static inline ShengGpuDcvsDecision sheng_gpu_dcvs_decide(
             out.want = min_active;
             out.reason = 7u;
         } else if (in->cur > min_active && in->peak_mhz * 10ull <= (uint64_t)sheng_gpu_mhz[in->cur - 1u] * 8ull) {
-            if (++st->down >= 8u + in->hold) {
+            if (++st->down >= 4u + in->hold) {
                 out.want = in->cur - 1u;
                 out.reason = 3u;
             }
@@ -318,8 +313,13 @@ static inline ShengGpuDcvsDecision sheng_gpu_dcvs_decide(
      * (L1 = 220 MHz / 2.14 GB/s under runtime effective config) until <= 90 C. */
     const int32_t resume_mc = cfg->max_mc - cfg->hyst_mc;
     if (in->gpu_mc != SHENG_GPU_THERMAL_NONE) {
-        if (in->gpu_mc >= cfg->max_mc) st->cooling = true;
-        else if (in->gpu_mc <= resume_mc) st->cooling = false;
+        if (in->gpu_mc >= cfg->max_mc) {
+            st->cooling = true;
+            st->warm_cap = 0u;
+        } else if (in->gpu_mc <= resume_mc) {
+            st->cooling = false;
+            st->warm_cap = 0u;
+        }
         if (st->cooling) {
             if (out.want > tfloor) {
                 out.want = tfloor;
@@ -333,6 +333,19 @@ static inline ShengGpuDcvsDecision sheng_gpu_dcvs_decide(
             const uint32_t step = (span_levels * headroom + (uint32_t)cfg->hyst_mc / 2u) / (uint32_t)cfg->hyst_mc;
             unsigned limit = warm_floor + (unsigned)step;
             if (limit > top) limit = top;
+            /* Match SM8550 DTS 1 C hysteresis before relaxing an active intermediate warm cap. */
+            if (st->warm_cap != 0u && limit > st->warm_cap) {
+                const int32_t hyst_mc = in->gpu_mc + 1000;
+                if (hyst_mc >= cfg->max_mc) {
+                    limit = st->warm_cap;
+                } else {
+                    const uint32_t h_head = (uint32_t)(cfg->max_mc - hyst_mc);
+                    const uint32_t h_step = (span_levels * h_head + (uint32_t)cfg->hyst_mc / 2u) / (uint32_t)cfg->hyst_mc;
+                    const unsigned h_limit = warm_floor + (unsigned)h_step;
+                    if (h_limit <= st->warm_cap) limit = st->warm_cap;
+                }
+            }
+            st->warm_cap = limit < top ? (uint8_t)limit : 0u;
             if (out.want > limit) {
                 out.want = limit;
                 out.reason = 3u;
@@ -341,6 +354,7 @@ static inline ShengGpuDcvsDecision sheng_gpu_dcvs_decide(
         }
     } else {
         st->cooling = false;
+        st->warm_cap = 0u;
     }
     return out;
 }

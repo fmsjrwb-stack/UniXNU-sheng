@@ -51,6 +51,10 @@ extern "C" bool qcom_ucsi_polling(void) __attribute__((weak_import));
 extern "C" uint32_t qcom_ucsi_request_data_host(uint8_t *) __attribute__((weak_import));
 extern "C" int qcom_ucsi_data_host(void) __attribute__((weak_import));
 extern "C" bool qcom_ucsi_connection(uint32_t *, uint32_t *) __attribute__((weak_import));
+// The Type-C Alt-Mode owner (32780) shares PMIC_RTR_ADSP_APPS when DisplayPort bring-up is enabled (dp=1).
+extern "C" uint32_t sheng_dp_altmode_start(uint8_t *) __attribute__((weak_import));
+extern "C" uint32_t sheng_dp_altmode_receive(const uint8_t *, uint32_t, uint8_t *) __attribute__((weak_import));
+extern "C" bool sheng_dp_is_active(void) __attribute__((weak_import));
 extern "C" ShengAdspChannel *sheng_adsp_channel(const char *, uint32_t, uint32_t, int, const ShengAdspClient *, void *) __attribute__((weak_import));
 extern "C" int sheng_adsp_send(ShengAdspChannel *, const void *, uint32_t) __attribute__((weak_import));
 // [0] stage (1 class up, 2 channel registered, 3 channel up, 4 published; negative: the step that failed), [1] percent, [2] mV,
@@ -108,7 +112,8 @@ class ShengBattery : public IOPMPowerSource {
     IOTimerEventSource *acDebounceTimer = nullptr;
     bool acDebounceArmed = false;
     bool serialPublished = false, lastChargeFaulted = false, thermalBypassEnabled = true;
-    uint8_t lastSmartChgMode = 0, lastSmartChgPct = 0, thermalBypassActive = 0;
+    uint8_t lastSmartChgMode = 0, lastSmartChgPct = 0;
+    ShengBatteryThermalBypass thermalBypassState = {};
     ShengChargeAuth auth;
     bool chargeAuthEnabled = true;
     bool cableKnown = false, usbDisconnected = false;
@@ -154,7 +159,11 @@ class ShengBattery : public IOPMPowerSource {
         }
         const int connected = ((status >> 19) & 1) && !usbDisconnected;
         const int pd_sink = ((status >> 16) & 7) == 3 && !((status >> 20) & 1);
-        sheng_charge_auth_observe(&auth, connected, pd_sink ? 6 : 5, now);
+        /* Match SharkyWoA bm_auth_should_start_mipps(): accept either UCSI PD sink OR firmware RealType PD/DRP/PPS. */
+        const int real_type = ((bm.valid >> BmRealType) & 1u) ? bm.value[BmRealType] : 0;
+        const int xm_pd = ((bm.valid >> BmUsbOnline) & 1u) && bm.value[BmUsbOnline] != 0 &&
+                          real_type >= 6 && real_type <= 8;
+        sheng_charge_auth_observe(&auth, connected, (pd_sink || xm_pd) ? 6 : 5, now);
         return true;
     }
 
@@ -229,11 +238,13 @@ class ShengBattery : public IOPMPowerSource {
                 if (tsnap.gpu_mc != THERMAL_NONE && (maxSocMc == THERMAL_NONE || tsnap.gpu_mc > maxSocMc))
                     maxSocMc = tsnap.gpu_mc;
             }
-            limit = sheng_battery_thermal_bypass_update(
-                &thermalBypassActive, thermalBypassEnabled ? 1 : 0, userLimit,
-                (s.external_known && s.external) ? 1 : 0, s.present ? s.percent : -1, maxSocMc);
+            const int32_t battTempMc = s.temperature_valid ? (int32_t)s.temperature * 10 : THERMAL_NONE;
+            limit = sheng_battery_thermal_bypass_step(
+                &thermalBypassState, thermalBypassEnabled ? 1 : 0, userLimit,
+                (s.external_known && s.external) ? 1 : 0, s.present ? s.percent : -1,
+                maxSocMc, battTempMc, chargeNowMs());
         } else {
-            thermalBypassActive = 0u;
+            thermalBypassState = {};
         }
         sheng_battmgr_set_charge_limit(&bm, limit);
         const uint8_t activeMode = bm.charge_suspended_by_us ? (bm.smart_chg_mode ? bm.smart_chg_mode : 1u) : 0u;
@@ -260,8 +271,14 @@ class ShengBattery : public IOPMPowerSource {
         uint32_t n = sheng_battmgr_next(&bm, out);
         if (!n) {
             if (auth.state == ChargeHostRole) {
-                auth.host_ready = qcom_ucsi_data_host ? qcom_ucsi_data_host() : -95;
-                if (!auth.host_ready && qcom_ucsi_request_data_host) ucsiSend(qcom_ucsi_request_data_host(ucsiOut));
+                // While DP Alt-Mode is active (e.g. PD pass-through charging on a C-to-DP hub),
+                // skip MiPPS DR_Swap so ADSP does not disrupt the active DisplayPort Alt-Mode session.
+                if (&sheng_dp_is_active && sheng_dp_is_active()) {
+                    auth.host_ready = -16;
+                } else {
+                    auth.host_ready = qcom_ucsi_data_host ? qcom_ucsi_data_host() : -95;
+                    if (!auth.host_ready && qcom_ucsi_request_data_host) ucsiSend(qcom_ucsi_request_data_host(ucsiOut));
+                }
             }
             n = sheng_charge_auth_next(&auth, chargeNowMs(), out);
         }
@@ -558,6 +575,10 @@ class ShengBattery : public IOPMPowerSource {
                 sheng_adsp_send(self->channel, enable, sheng_battmgr_enable_request(enable));
                 if (qcom_ucsi_start && self->ucsiDelayMs) {self->ucsiPending = true; self->ucsiTimer->setTimeoutMS(self->ucsiDelayMs);}
                 else if (qcom_ucsi_start) self->ucsiSend(qcom_ucsi_start(self->ucsiOut));
+                if (sheng_dp_altmode_start) {
+                    const uint32_t n = sheng_dp_altmode_start(self->ucsiOut);
+                    if (n && n <= kMessage) sheng_adsp_send(self->channel, self->ucsiOut, n);
+                }
                 sheng_battmgr_refresh(&self->bm, 1);
                 self->pump();
                 self->refresh->setTimeoutMS(kRefreshMs);
@@ -610,6 +631,13 @@ class ShengBattery : public IOPMPowerSource {
                 self->ucsiSend(qcom_ucsi_receive(data, length, self->ucsiOut));
                 self->observeCable();
                 self->pump();
+                continue;
+            }
+            if (sheng_dp_altmode_receive && length >= 4 &&
+                ((uint32_t)data[0] | ((uint32_t)data[1] << 8) | ((uint32_t)data[2] << 16) | ((uint32_t)data[3] << 24)) == 32780u) {
+                const uint32_t reply = sheng_dp_altmode_receive(data, length, self->ucsiOut);
+                if (reply && reply <= kMessage && self->channel)
+                    sheng_adsp_send(self->channel, self->ucsiOut, reply);
                 continue;
             }
             if (sheng_charge_auth_receive(&self->auth, data, length, chargeNowMs())) {

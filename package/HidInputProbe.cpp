@@ -22,6 +22,8 @@ extern "C" IOService *native_hid_input_allocate(void);
 extern "C" IOService *native_hid_touch_allocate(void);
 extern "C" IOService *native_hid_power_key_allocate(void) __attribute__((weak_import));
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+extern "C" IOService *native_hid_pen_allocate(void);
+extern "C" IOService *native_hid_pen_pointer_allocate(void);
 extern "C" void sheng_als_hid_static_init(void) __asm__("__GLOBAL__sub_I_ShengAlsHidService.cpp") __attribute__((weak_import));
 extern "C" IOService *sheng_als_hid_allocate(void) __attribute__((weak_import));
 #endif
@@ -262,11 +264,12 @@ void native_hid_input_probe(void) {
                         if(attached)device->detach(resource);
                         OSSafeReleaseNULL(device);native_hid_input_object=0;
                     }
+                    if(started) {
+                        thread_t guard=nullptr;
+                        if(kernel_thread_start(digitizerPairGuard,device,&guard)==KERN_SUCCESS)thread_deallocate(guard);
+                    }
                     unsigned touchHid=0;
                     unsigned split=0;
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-                    split=1;
-#endif
                     PE_parse_boot_argn("touch-split",&split,sizeof(split));
                     if(started && split==1 && PE_parse_boot_argn("touch-hid",&touchHid,sizeof(touchHid)) && touchHid==1) {
                         // Separate digitizer service (primary usage Digitizer/Touch Screen, Built-In).
@@ -274,11 +277,23 @@ void native_hid_input_probe(void) {
                         bool touchStarted=touch && touch->metaCast("IOHIDDevice") && touch->init() && touch->attach(resource) && touch->start(resource);
                         if(!touchStarted && touch){touch->detach(resource);OSSafeReleaseNULL(touch);}
                     }
-                    if(started && split!=1) {
-                        thread_t guard=nullptr;
-                        if(kernel_thread_start(digitizerPairGuard,device,&guard)==KERN_SUCCESS)thread_deallocate(guard);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+                    unsigned pen = 0;
+                    if (started && PE_parse_boot_argn("touch-pen", &pen, sizeof pen) && pen == 1) {
+                        IOService *pointer=native_hid_pen_pointer_allocate();
+                        const bool pointerAttached=pointer && pointer->init() && pointer->attach(resource);
+                        if(!pointerAttached || !pointer->start(resource)) {
+                            if(pointerAttached)pointer->detach(resource);
+                            OSSafeReleaseNULL(pointer);
+                        }
+                        IOService *devicePen = native_hid_pen_allocate();
+                        const bool attachedPen = devicePen && devicePen->init() && devicePen->attach(resource);
+                        if (!attachedPen || !devicePen->start(resource)) {
+                            if (attachedPen) devicePen->detach(resource);
+                            OSSafeReleaseNULL(devicePen);
+                        }
                     }
-#if !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
+#else
                     unsigned buttons = 0;
                     if (started && native_hid_power_key_allocate &&
                         PE_parse_boot_argn("buttons", &buttons, sizeof buttons) && buttons == 1) {

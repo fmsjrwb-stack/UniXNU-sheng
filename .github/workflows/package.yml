@@ -155,6 +155,49 @@ jobs:
           print("Patched RootLayout.h -> linux")
           PY
 
+      - name: patch UniXNU runtime for focus_pen
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          bbr = Path("UniXNU/scripts/build-boot-runtime.py")
+          text = bbr.read_text()
+          if "request.get('focus_pen')" not in text:
+              anchor = "        if request.get('fingerprint'):\n            addon = build_fingerprint_runtime(request, addon, work, out)\n"
+              pen_block = (
+                  anchor
+                  + "        if request.get('focus_pen'):\n"
+                  + "            if request.get('target') != 'macos27' or addon is None:\n"
+                  + "                raise ValueError('Focus Pen needs a macOS runtime addon')\n"
+                  + "            pen = work / 'focus-pen'\n"
+                  + "            run(sys.executable, Path(request['device']) / 'scripts/build-focus-pen.py', '--out', pen)\n"
+                  + "            (out / 'focus-pen-service.json').write_bytes((pen / 'manifest.json').read_bytes())\n"
+                  + "            candidate = work / 'focus-pen-addon.bin'\n"
+                  + "            script('addon-add-dir.py', addon, candidate, 'bin', pen / 'bin',\n"
+                  + "                   'Applications', pen / 'Applications', 'Library/LaunchDaemons', pen / 'Library/LaunchDaemons',\n"
+                  + "                   'Library/LaunchAgents', pen / 'Library/LaunchAgents')\n"
+                  + "            addon = out / 'focus-pen-addon.bin'\n"
+                  + "            candidate.replace(addon)\n"
+              )
+              assert anchor in text, f"Expected fingerprint anchor not found in {bbr}"
+              text = text.replace(anchor, pen_block, 1)
+              trust_old = "or request.get('fingerprint')):"
+              trust_new = "or request.get('fingerprint') or request.get('focus_pen')):"
+              assert trust_old in text, f"Expected trust-cache anchor not found in {bbr}"
+              text = text.replace(trust_old, trust_new, 1)
+              bbr.write_text(text)
+              print("Patched build-boot-runtime.py -> focus_pen")
+
+          rt = Path("UniXNU/scripts/unixnu/runtime.py")
+          rtext = rt.read_text()
+          if "spec.get('focus_pen')" not in rtext:
+              rt_old = "spec.get('firmware_tools') or spec.get('fingerprint') or want_apple_auth):"
+              rt_new = "spec.get('firmware_tools') or spec.get('fingerprint') or spec.get('focus_pen') or want_apple_auth):"
+              assert rt_old in rtext, f"Expected runtime.py anchor not found in {rt}"
+              rt.write_text(rtext.replace(rt_old, rt_new, 1))
+              print("Patched runtime.py -> focus_pen")
+          PY
+
       - name: select Xcode
         run: |
           XCODE_DEV=""

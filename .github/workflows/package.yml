@@ -47,6 +47,11 @@ on:
         description: "Required SHA-256 when data_seed_url is supplied"
         type: string
         default: ""
+      runner:
+        description: "GitHub Actions macOS runner (macos-26-intel avoids the ARM64 capacity queue)"
+        type: choice
+        options: ["macos-26-intel", "macos-26"]
+        default: "macos-26-intel"
 
 permissions:
   contents: read
@@ -57,7 +62,7 @@ concurrency:
 
 jobs:
   package:
-    runs-on: macos-26
+    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
     timeout-minutes: 360
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1

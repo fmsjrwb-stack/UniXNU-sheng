@@ -20,10 +20,12 @@ iPadOS (`27` / `26` / `17`) 近期未维护，仍需测试。
 | 触控 | ✅ 可用 | Novatek SPI 触控，防误触，唤醒恢复 |
 | 键盘与输入 | ✅ 可用 | 磁吸 Pogo 键盘套，触控板，背光，霍尔合盖，外接 USB/蓝牙键鼠 |
 | USB-C 与 OTG | ✅ 可用 | DWC3 Device + xHCI Host/OTG (硬盘/扩展坞)，UCSI，PS5169 |
-| Wi-Fi 与网络 | ✅ 可用 | WCN7850 2.4/5 GHz，AWDL / AirDrop，USB 有线网卡 |
+| Wi-Fi 与网络 | ✅ 可用 | WCN7850 2.4/5 GHz，AWDL，USB 有线网卡 |
+| AirDrop | ✅ 可用 | 仅所有人 |
 | 蓝牙 | ✅ 可用 | WCN7850 HCI，音频与 HID |
 | 音频与麦克风 | ✅ 可用 | 8 扬声器 Dolby/CS35L43 HAL，4 麦 SoundWire |
 | 电池与充电 | ✅ 可用 | 双电量计，PD/MiPPS，官方温控与旁路，Pogo 协同 |
+| 休眠与唤醒 | ✅ 可用 | 息屏待机，合盖/电源键休眠唤醒，核级 PSCI 休眠 |
 | 光线传感器 | ✅ 可用 | QMI/SNS ALS 自动亮度 |
 | 指纹 | ✅ 可用 | FPC1020 TA，`Xiaomi Fingerprint.app`，`sudo` PAM (自备 TA) |
 | 按键与指示灯 | ✅ 可用 | 电源/音量键，状态 LED |

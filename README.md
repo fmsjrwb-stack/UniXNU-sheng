@@ -20,10 +20,12 @@ iPadOS (`27` / `26` / `17`) is unmaintained and untested recently.
 | Touch | ✅ Working | Novatek SPI touch, palm rejection, wake recovery |
 | Keyboard & Input | ✅ Working | Pogo cover, trackpad, backlight, lid Hall, USB/BT keyboards & mice |
 | USB-C & OTG | ✅ Working | DWC3 Device + xHCI Host/OTG (drives, docks, hubs), UCSI, PS5169 |
-| Wi-Fi & Net | ✅ Working | WCN7850 2.4/5 GHz, AWDL / AirDrop, USB Ethernet |
+| Wi-Fi & Net | ✅ Working | WCN7850 2.4/5 GHz, AWDL, USB Ethernet |
+| AirDrop | ✅ Working | Everyone only |
 | Bluetooth | ✅ Working | WCN7850 HCI, audio & HID |
 | Audio & Mic | ✅ Working | 8-speaker Dolby/CS35L43 HAL, 4-mic SoundWire |
 | Battery & Charge | ✅ Working | Dual-gauge, PD/MiPPS, official thermal & bypass, pogo coordination |
+| Sleep & Wake | ✅ Working | Display standby, lid/power-button sleep & wake, core PSCI wait |
 | Ambient Light | ✅ Working | QMI/SNS ALS auto-brightness |
 | Fingerprint | ✅ Working | FPC1020 TA, `Xiaomi Fingerprint.app`, `sudo` PAM (owner TAs) |
 | Buttons & LED | ✅ Working | Power/volume keys, status LED |

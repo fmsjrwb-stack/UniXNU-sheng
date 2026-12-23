@@ -53,6 +53,7 @@ extern "C" {
 #include "NvtTouchCore.h"
 #include "TouchBoard.h"
 #include "TouchLid.h"
+#include "TouchWake.h"
 #include "TouchDoze.h"
 #include "TouchTrace.h"
 #include "TouchDiagExport.h"
@@ -809,6 +810,10 @@ static void touchIrq(void *) {
 // Display standby TDDI guard: non-blocking signal from ShengDisplayStandby after 0x11 -> 0x29 wake.
 static volatile uint32_t gDisplayWakeCheckReq;
 extern "C" { volatile uint32_t native_touch_wake_diag[6]; }
+// [0] processed frames with fingers, [1] frames that only collected the reference, [2] frames suppressed as a palm.
+extern "C" { volatile uint32_t native_touch_detect[3]; }
+// The interrupt line now: 0 low, 1 high, 2 before the pin is mapped.
+extern "C" uint32_t native_touch_pin_level(void) {return gTouchPin ? gTouchPin[0x4 / 4] & 1u : 2u;}
 extern "C" void sheng_touch_post_display_wake(void) {
     __atomic_store_n(&gDisplayWakeCheckReq, 1u, __ATOMIC_RELEASE);
     __atomic_fetch_add(&gTouchIrqEvents, 1, __ATOMIC_RELEASE);
@@ -1101,22 +1106,16 @@ static void touchThread(void *, wait_result_t) {
             if (__atomic_exchange_n(&gDisplayWakeCheckReq, 0u, __ATOMIC_ACQ_REL) != 0u) {
                 native_touch_wake_diag[0] = native_touch_wake_diag[0] + 1;
                 IOSleep(30); // allow NT36532E TDDI post-0x29 internal power-up settle
-                bool tddiAlive = false;
                 struct nvt_fw_info winfo = {};
-                uint8_t wakeCheckPk[NVT_THP_PEEK_LEN];
-                // Only consider TDDI alive if BOTH fw_info checksum is valid (fw_ver != 0) AND THP frames advance.
-                if (nvt_get_fw_info(&s->chip, &winfo) == 0 && winfo.fw_ver != 0) {
-                    for (unsigned tries = 0; tries < 6; ++tries) {
-                        if (nvt_peek_frame_header(&s->chip, wakeCheckPk) == 0 &&
-                            nvt_peek_valid(wakeCheckPk) &&
-                            nvt_peek_counter(wakeCheckPk) != lastCounter) {
-                            tddiAlive = true;
-                            break;
-                        }
-                        IOSleep(20);
-                    }
+                const bool firmware = !nvt_get_fw_info(&s->chip, &winfo) && winfo.fw_ver;
+                touch_wake_peek peeks[TOUCH_WAKE_PEEKS] = {};
+                for (unsigned i = 0; firmware && i < TOUCH_WAKE_PEEKS; ++i) {
+                    uint8_t pk[NVT_THP_PEEK_LEN];
+                    if (i) IOSleep(TOUCH_WAKE_PEEK_MS);
+                    peeks[i].valid = !nvt_peek_frame_header(&s->chip, pk) && nvt_peek_valid(pk);
+                    if (peeks[i].valid) peeks[i].counter = nvt_peek_counter(pk);
                 }
-                if (tddiAlive) {
+                if (touch_wake_scan_live(firmware, peeks, TOUCH_WAKE_PEEKS)) {
                     native_touch_wake_diag[1] = native_touch_wake_diag[1] + 1;
                     native_touch_wake_diag[5] = winfo.fw_ver;
                 } else {
@@ -1353,6 +1352,9 @@ static void touchThread(void *, wait_result_t) {
                 const auto merges = s->core->merges;
                 const unsigned long healed = s->core->rebuilds[NVT_REBUILD_HEAL];
                 int n = nvt_touch_process(s->core, matrix, type, out, NVT_SLOTS);
+                if (n > 0) native_touch_detect[0] = native_touch_detect[0] + 1;
+                else if (n < 0) native_touch_detect[1] = native_touch_detect[1] + 1;
+                native_touch_detect[2] = static_cast<uint32_t>(s->core->palm_frames);
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
                 if (n >= 0 && !gScriptedDown) {
                     // Guard against a sudden full-slot burst. Keep feeding the tracker so

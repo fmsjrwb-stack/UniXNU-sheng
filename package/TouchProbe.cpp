@@ -1354,7 +1354,7 @@ static void touchThread(void *, wait_result_t) {
                 int n = nvt_touch_process(s->core, matrix, type, out, NVT_SLOTS);
                 if (n > 0) native_touch_detect[0] = native_touch_detect[0] + 1;
                 else if (n < 0) native_touch_detect[1] = native_touch_detect[1] + 1;
-                native_touch_detect[2] = static_cast<uint32_t>(s->core->palm_frames);
+                native_touch_detect[2] = static_cast<uint32_t>(s->core->ends[NVT_MISS_PALM]);
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
                 if (n >= 0 && !gScriptedDown) {
                     // Guard against a sudden full-slot burst. Keep feeding the tracker so

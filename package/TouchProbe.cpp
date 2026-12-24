@@ -819,6 +819,15 @@ extern "C" void sheng_touch_post_display_wake(void) {
     __atomic_fetch_add(&gTouchIrqEvents, 1, __ATOMIC_RELEASE);
     thread_wakeup((event_t)&gTouchIrqEvents);
 }
+extern "C" void sheng_touch_lid_changed(void) {
+    __atomic_fetch_add(&gTouchIrqEvents, 1, __ATOMIC_RELEASE);
+    thread_wakeup((event_t)&gTouchIrqEvents);
+}
+extern "C" void sheng_touch_charger_changed(int online) {
+    (void)online;
+    __atomic_fetch_add(&gTouchIrqEvents, 1, __ATOMIC_RELEASE);
+    thread_wakeup((event_t)&gTouchIrqEvents);
+}
 static bool armTouchIrq(Session &s) {
     gTouchPin = reinterpret_cast<volatile uint32_t *>(s.tlmmIrq.va);
     uint32_t cfg = gTouchPin[0x8 / 4];

@@ -447,8 +447,12 @@ jobs:
           if ! scripts/package.sh "${args[@]}" 2>&1 | tee /tmp/package.log; then
             python3 - <<'PY'
           from pathlib import Path
-          lines = Path('/tmp/package.log').read_text(errors='replace').splitlines()
-          tail = '\n'.join(lines[-35:]).replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
+          lines = [
+              l for l in Path('/tmp/package.log').read_text(errors='replace').splitlines()
+              if 'ld: warning: linking arm64e file' not in l
+          ]
+          tail = '\n'.join(lines[-45:])[-3500:]
+          tail = tail.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
           print(f'::error title=package.sh failure::{tail}')
           PY
             exit 1

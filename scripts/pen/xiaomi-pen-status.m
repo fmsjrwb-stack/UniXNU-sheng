@@ -449,17 +449,17 @@ static void powerInterestChanged(void *context,io_service_t service,natural_t me
             item = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
             item.button.image=[NSImage imageWithSystemSymbolName:@"pencil.tip.crop.circle" accessibilityDescription:@"Xiaomi Pen"];
             item.button.image.template=YES;
-            if(!item.button.image)item.button.title=@"笔";
+            if(!item.button.image)item.button.title=@"Pen";
             NSMenu *m = [[NSMenu alloc] initWithTitle:@"Xiaomi Pen"];
-            stateRow = [m addItemWithTitle:@"等待笔状态" action:NULL keyEquivalent:@""];
-            batteryRow = [m addItemWithTitle:@"电量未知" action:NULL keyEquivalent:@""];
-            placementRow = [m addItemWithTitle:@"磁吸状态未知" action:NULL keyEquivalent:@""];
+            stateRow = [m addItemWithTitle:@"Waiting for pen status" action:NULL keyEquivalent:@""];
+            batteryRow = [m addItemWithTitle:@"Battery unknown" action:NULL keyEquivalent:@""];
+            placementRow = [m addItemWithTitle:@"Dock state unknown" action:NULL keyEquivalent:@""];
             [m addItem:[NSMenuItem separatorItem]];
-            NSMenuItem *panel=[m addItemWithTitle:@"打开 Xiaomi Pen…" action:@selector(showSettings:) keyEquivalent:@","];panel.target=self;
-            NSMenuItem *retry = [m addItemWithTitle:@"重新尝试连接" action:@selector(retry:) keyEquivalent:@""]; retry.target = self;
-            NSMenuItem *settings = [m addItemWithTitle:@"打开蓝牙设置" action:@selector(settings:) keyEquivalent:@""]; settings.target = self;
-            NSMenuItem *about = [m addItemWithTitle:@"来源、许可证与适配范围" action:@selector(about:) keyEquivalent:@""]; about.target = self;
-            NSMenuItem *quit = [m addItemWithTitle:@"退出" action:@selector(quit:) keyEquivalent:@"q"]; quit.target = self;
+            NSMenuItem *panel=[m addItemWithTitle:@"Open Xiaomi Pen…" action:@selector(showSettings:) keyEquivalent:@","];panel.target=self;
+            NSMenuItem *retry = [m addItemWithTitle:@"Retry Connection" action:@selector(retry:) keyEquivalent:@""]; retry.target = self;
+            NSMenuItem *settings = [m addItemWithTitle:@"Open Bluetooth Settings" action:@selector(settings:) keyEquivalent:@""]; settings.target = self;
+            NSMenuItem *about = [m addItemWithTitle:@"Source, Licenses & Scope" action:@selector(about:) keyEquivalent:@""]; about.target = self;
+            NSMenuItem *quit = [m addItemWithTitle:@"Quit" action:@selector(quit:) keyEquivalent:@"q"]; quit.target = self;
             item.menu = m;
             [[NSDistributedNotificationCenter defaultCenter] addObserver:self selector:@selector(showSettings:)
                 name:@"org.unixnu.xiaomi-pen-status.show" object:nil];
@@ -479,51 +479,51 @@ static void powerInterestChanged(void *context,io_service_t service,natural_t me
     NSString *iconPath=[[NSBundle mainBundle] pathForResource:@"AppIcon" ofType:@"icns"];
     icon.image=iconPath?[[NSImage alloc] initWithContentsOfFile:iconPath]:[NSImage imageNamed:NSImageNameApplicationIcon];
     [icon.widthAnchor constraintEqualToConstant:64].active=YES;[icon.heightAnchor constraintEqualToConstant:64].active=YES;
-    NSStackView *heading=[NSStackView stackViewWithViews:@[icon,panelStack(@[panelLabel(@"Xiaomi Pen",25,YES),panelLabel(@"焦点触控笔 · macOS",13,NO)])]];
+    NSStackView *heading=[NSStackView stackViewWithViews:@[icon,panelStack(@[panelLabel(@"Xiaomi Pen",25,YES),panelLabel(@"Focus Pen · macOS",13,NO)])]];
     heading.spacing=10;
-    connectionDetail=panelLabel(@"正在读取设备状态",16,YES);
-    serviceDetail=panelLabel(@"正在读取笔压服务",13,NO);
-    batteryDetail=panelLabel(@"电量未知",13,NO);placementDetail=panelLabel(@"磁吸状态未知",13,NO);
-    pressureValue=panelLabel(@"等待笔输入",15,YES);
+    connectionDetail=panelLabel(@"Reading device status…",16,YES);
+    serviceDetail=panelLabel(@"Reading pressure service…",13,NO);
+    batteryDetail=panelLabel(@"Battery unknown",13,NO);placementDetail=panelLabel(@"Dock state unknown",13,NO);
+    pressureValue=panelLabel(@"Waiting for pen input",15,YES);
     pressureBar=[[NSProgressIndicator alloc] initWithFrame:NSMakeRect(0,0,540,14)];
     pressureBar.indeterminate=NO;pressureBar.minValue=0;pressureBar.maxValue=8191;
     [pressureBar.widthAnchor constraintEqualToConstant:540].active=YES;
-    buttonDetail=panelLabel(@"侧键输入：等待服务",13,NO);
-    NSButton *batteryToggle=[NSButton checkboxWithTitle:@"在菜单栏显示可用电量" target:self action:@selector(toggleBattery:)];
+    buttonDetail=panelLabel(@"Buttons: waiting for service",13,NO);
+    NSButton *batteryToggle=[NSButton checkboxWithTitle:@"Show battery in menu bar" target:self action:@selector(toggleBattery:)];
     batteryToggle.state=[[NSUserDefaults standardUserDefaults] boolForKey:@"ShowBattery"]?NSControlStateValueOn:NSControlStateValueOff;
-    NSButton *dockToggle=[NSButton checkboxWithTitle:@"磁吸时显示顶部提示" target:self action:@selector(toggleDockNotice:)];
+    NSButton *dockToggle=[NSButton checkboxWithTitle:@"Show top popup when docked" target:self action:@selector(toggleDockNotice:)];
     dockToggle.state=[[NSUserDefaults standardUserDefaults] boolForKey:@"ShowDockNotice"]?NSControlStateValueOn:NSControlStateValueOff;
     NSStackView *displayOptions=[NSStackView stackViewWithViews:@[batteryToggle,dockToggle]];displayOptions.spacing=20;
     NSView *status=panelStack(@[connectionDetail,serviceDetail,batteryDetail,placementDetail,
-        panelLabel(@"实时笔压",13,YES),pressureValue,pressureBar,buttonDetail,displayOptions]);
+        panelLabel(@"Live Pressure",13,YES),pressureValue,pressureBar,buttonDetail,displayOptions]);
     unsigned motion=PEN_MOTION_DEFAULT_V3;size_t motionSize=sizeof motion;
     BOOL motionAvailable=sysctlbyname("kern.unixnu_pen_motion",&motion,&motionSize,NULL,0)==0 && motionSize==sizeof motion && pen_motion_valid(motion);
     if(!motionAvailable)motion=PEN_MOTION_DEFAULT_V3;
     scrollSpeed=[NSSlider sliderWithValue:pen_motion_slider_position(motion&8191) minValue:0 maxValue:1000 target:self action:@selector(changeMotion:)];
     scrollSpeed.continuous=NO;scrollSpeed.enabled=motionAvailable;
     [scrollSpeed.widthAnchor constraintEqualToConstant:380].active=YES;
-    speedDetail=panelLabel(@"滚动速度（0～50，低速曲线）",14,YES);
+    speedDetail=panelLabel(@"Scroll Speed (0–50, low-speed curve)",14,YES);
     speedInput=[NSTextField textFieldWithString:[NSString stringWithFormat:@"%.2f",(motion&8191)/100.0]];
     NSNumberFormatter *format=[NSNumberFormatter new];format.numberStyle=NSNumberFormatterDecimalStyle;
     format.minimum=@0;format.maximum=@50;format.maximumFractionDigits=2;format.minimumFractionDigits=2;
     speedInput.formatter=format;speedInput.target=self;speedInput.action=@selector(changeMotion:);speedInput.enabled=motionAvailable;
     [speedInput.widthAnchor constraintEqualToConstant:80].active=YES;
     scrollDirection=[[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
-    [scrollDirection addItemsWithTitles:@[@"正向",@"反向"]];[scrollDirection selectItemAtIndex:(motion>>15)&1];
+    [scrollDirection addItemsWithTitles:@[@"Normal",@"Reverse"]];[scrollDirection selectItemAtIndex:(motion>>15)&1];
     stabilization=[[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
-    [stabilization addItemsWithTitles:@[@"防抖关闭",@"轻度防抖",@"均衡防抖",@"较强防抖"]];
+    [stabilization addItemsWithTitles:@[@"Stabilization Off",@"Light Stabilization",@"Balanced",@"Strong"]];
     [stabilization selectItemAtIndex:(motion>>13)&3];
     NSArray<NSString *> *(^keyTitles)(NSString *) = ^NSArray<NSString *> *(NSString *nativeTitle) {
-        return @[@"按住移动滚动",nativeTitle,@"禁用",@"按住右键",@"按住中键",
-                 @"区域截屏 (⌘⇧4)",@"撤销 (⌘Z)",@"重做 (⌘⇧Z)",@"复制 (⌘C)",
-                 @"粘贴 (⌘V)",@"聚焦搜索 (⌘Space)",@"橡皮擦 (E)",@"画笔 (B)"];
+        return @[@"Hold & Move to Scroll",nativeTitle,@"Disabled",@"Hold Right Click",@"Hold Middle Click",
+                 @"Area Screenshot (⌘⇧4)",@"Undo (⌘Z)",@"Redo (⌘⇧Z)",@"Copy (⌘C)",
+                 @"Paste (⌘V)",@"Spotlight (⌘Space)",@"Eraser (E)",@"Brush (B)"];
     };
     keyActionA=[[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
     keyActionB=[[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
     keyActionFocus=[[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
-    [keyActionA addItemsWithTitles:keyTitles(@"原生向下翻页")];
-    [keyActionB addItemsWithTitles:keyTitles(@"原生向上翻页")];
-    [keyActionFocus addItemsWithTitles:keyTitles(@"原生 F19")];
+    [keyActionA addItemsWithTitles:keyTitles(@"Native Page Down")];
+    [keyActionB addItemsWithTitles:keyTitles(@"Native Page Up")];
+    [keyActionFocus addItemsWithTitles:keyTitles(@"Native F19")];
     [keyActionA selectItemAtIndex:pen_motion_key_mode(motion,0)];
     [keyActionB selectItemAtIndex:pen_motion_key_mode(motion,1)];
     [keyActionFocus selectItemAtIndex:pen_motion_key_mode(motion,2)];
@@ -531,37 +531,37 @@ static void powerInterestChanged(void *context,io_service_t service,natural_t me
         control.target=self;control.action=@selector(changeMotion:);control.enabled=motionAvailable;
     }
     NSStackView *(^keyLine)(NSString *, NSPopUpButton *) = ^NSStackView *(NSString *name, NSPopUpButton *popup) {
-        NSTextField *lbl=panelLabel(name,12,NO);[lbl.widthAnchor constraintEqualToConstant:140].active=YES;
-        [popup.widthAnchor constraintEqualToConstant:190].active=YES;
+        NSTextField *lbl=panelLabel(name,12,NO);[lbl.widthAnchor constraintEqualToConstant:155].active=YES;
+        [popup.widthAnchor constraintEqualToConstant:195].active=YES;
         NSStackView *row=[NSStackView stackViewWithViews:@[lbl,popup]];row.spacing=10;return row;
     };
     NSStackView *speedRow=[NSStackView stackViewWithViews:@[speedInput,scrollDirection,stabilization]];speedRow.spacing=12;
     NSStackView *keyList=[NSStackView stackViewWithViews:@[
-        keyLine(@"侧键 A（靠近笔尖）",keyActionA),
-        keyLine(@"侧键 B（靠近笔尾）",keyActionB),
-        keyLine(@"焦点键（顶部圆点）",keyActionFocus)]];
+        keyLine(@"Side Button A (Tip)",keyActionA),
+        keyLine(@"Side Button B (Tail)",keyActionB),
+        keyLine(@"Focus Button (Top Dot)",keyActionFocus)]];
     keyList.orientation=NSUserInterfaceLayoutOrientationVertical;keyList.alignment=NSLayoutAttributeLeading;keyList.spacing=8;
-    motionDetail=panelLabel(motionAvailable?@"已保存的配置；松开按键后生效，无需辅助功能权限。":@"当前内核不支持，请安装配套版本。",12,NO);
+    motionDetail=panelLabel(motionAvailable?@"Saved settings; take effect after releasing buttons (no Accessibility permission required).":@"Not supported by current kernel; install matching kernel.",12,NO);
     NSView *controls=panelStack(@[speedDetail,scrollSpeed,
-        panelLabel(@"左半段 0～1 精调；右半段 1～50；0 关闭滚动，最小步进 0.01。",12,NO),
-        speedRow,panelLabel(@"按键功能（三键均支持独立自选）",14,YES),keyList,motionDetail,
-        panelLabel(@"快捷按键由内核原生 HID 发出，离屏空中按压也可直接触发截屏、撤销、搜索等操作。",12,NO)]);
+        panelLabel(@"Left half: 0–1 fine control; right half: 1–50; 0 disables scrolling (0.01 step).",12,NO),
+        speedRow,panelLabel(@"Button Actions (all 3 buttons configurable)",14,YES),keyList,motionDetail,
+        panelLabel(@"Shortcut actions are emitted via native kernel HID and also work off-screen.",12,NO)]);
     NSView *about=panelStack(@[
         panelLabel(@"Xiaomi Pen 0.6",18,YES),
         panelLabel(@"@UniXnu · @DinnerABC",14,YES),
-        panelLabel(@"适用于 Xiaomi Pad 6S Pro 的 macOS 焦点触控笔工具。",14,NO),
-        panelLabel(@"连接与磁吸信息来自系统设备状态；笔压与三颗物理按键（A / B / 焦点键）均由内核直接接收，开箱即用，无需输入监控或辅助功能权限。",13,NO),
-        panelLabel(@"顶部磁吸提示采用类灵动岛弹性胶囊，不抢占前台焦点，兼容 macOS 27.2 与 27.3。",13,NO),
-        panelLabel(@"逐应用按键映射与自定义压力曲线尚未接入。诊断摘要不包含笔地址、设备标识或密钥。",13,NO),
-        [NSButton buttonWithTitle:@"查看来源与许可证" target:self action:@selector(about:)]]);
+        panelLabel(@"macOS Xiaomi Focus Pen utility for Xiaomi Pad 6S Pro.",14,NO),
+        panelLabel(@"Connection and dock state come from system power telemetry; pressure and all three physical buttons (A / B / Focus) are handled directly in the kernel without Input Monitoring or Accessibility permissions.",13,NO),
+        panelLabel(@"Top dock notifications use a non-activating floating capsule without stealing focus.",13,NO),
+        panelLabel(@"Per-app keymaps and custom pressure curves are not yet implemented. Diagnostic exports exclude pen addresses, device IDs, and keys.",13,NO),
+        [NSButton buttonWithTitle:@"View Source & Licenses" target:self action:@selector(about:)]]);
     NSTabView *tabs=[[NSTabView alloc] initWithFrame:NSMakeRect(0,0,606,360)];controlTabs=tabs;
     tabs.tabViewType=NSNoTabsNoBorder;
-    for(NSArray *entry in @[@[@"设备",status],@[@"操作与按键",controls],@[@"关于",about]]) {
+    for(NSArray *entry in @[@[@"Device",status],@[@"Controls",controls],@[@"About",about]]) {
         NSTabViewItem *tab=[[NSTabViewItem alloc] initWithIdentifier:entry[0]];tab.label=entry[0];tab.view=entry[1];[tabs addTabViewItem:tab];
     }
     [tabs.widthAnchor constraintEqualToConstant:606].active=YES;[tabs.heightAnchor constraintEqualToConstant:360].active=YES;
     NSMutableArray *selectors=[NSMutableArray array];
-    for(NSString *title in @[@"设备",@"操作与按键",@"关于"]) {
+    for(NSString *title in @[@"Device",@"Controls",@"About"]) {
         NSButton *button=[NSButton buttonWithTitle:title target:self action:@selector(selectPanelTab:)];
         button.bordered=NO;button.font=[NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
         button.tag=selectors.count;[selectors addObject:button];
@@ -570,10 +570,10 @@ static void powerInterestChanged(void *context,io_service_t service,natural_t me
     NSStackView *tabRow=[NSStackView stackViewWithViews:tabButtons];tabRow.spacing=24;
     [self selectPanelTab:tabButtons.firstObject];
     NSStackView *actions=[NSStackView stackViewWithViews:@[
-        [NSButton buttonWithTitle:@"重新连接" target:self action:@selector(retry:)],
-        [NSButton buttonWithTitle:@"蓝牙设置" target:self action:@selector(settings:)],
-        [NSButton buttonWithTitle:@"显示服务" target:self action:@selector(revealService:)],
-        [NSButton buttonWithTitle:@"复制诊断" target:self action:@selector(copyDiagnostics:)]]];actions.spacing=12;
+        [NSButton buttonWithTitle:@"Reconnect" target:self action:@selector(retry:)],
+        [NSButton buttonWithTitle:@"Bluetooth Settings" target:self action:@selector(settings:)],
+        [NSButton buttonWithTitle:@"Reveal Service" target:self action:@selector(revealService:)],
+        [NSButton buttonWithTitle:@"Copy Diagnostics" target:self action:@selector(copyDiagnostics:)]]];actions.spacing=12;
     NSStackView *root=panelStack(@[heading,tabRow,tabs,actions]);root.spacing=8;
     NSView *content=[[NSView alloc] initWithFrame:NSMakeRect(0,0,650,590)];
     content.wantsLayer=YES;content.layer.backgroundColor=NSColor.windowBackgroundColor.CGColor;
@@ -600,7 +600,7 @@ static void powerInterestChanged(void *context,io_service_t service,natural_t me
 - (void)changeMotion:(id)sender {
     unsigned units=sender==scrollSpeed?pen_motion_slider_units(scrollSpeed.doubleValue):
         (unsigned)(speedInput.doubleValue*100.0+0.5);
-    if(units>5000){motionDetail.stringValue=@"灵敏度请输入 0～50，最多两位小数。";return;}
+    if(units>5000){motionDetail.stringValue=@"Enter sensitivity from 0 to 50 (up to 2 decimals).";return;}
     unsigned options=pen_motion_pack_v3(units,(unsigned)stabilization.indexOfSelectedItem,
         (unsigned)scrollDirection.indexOfSelectedItem,(unsigned)keyActionA.indexOfSelectedItem,
         (unsigned)keyActionB.indexOfSelectedItem,(unsigned)keyActionFocus.indexOfSelectedItem);
@@ -608,8 +608,8 @@ static void powerInterestChanged(void *context,io_service_t service,natural_t me
         [[NSUserDefaults standardUserDefaults] setInteger:options forKey:@"PenMotionOptionsV3"];
         speedInput.stringValue=[NSString stringWithFormat:@"%.2f",units/100.0];
         scrollSpeed.doubleValue=pen_motion_slider_position(units);
-        motionDetail.stringValue=@"已保存；松开按键后立即生效，无需辅助功能权限。";
-    } else motionDetail.stringValue=@"设置未生效，请检查配套内核；未保存此次修改。";
+        motionDetail.stringValue=@"Saved; takes effect immediately after releasing buttons.";
+    } else motionDetail.stringValue=@"Settings did not apply; check kernel support. Changes were not saved.";
 }
 - (void)toggleDockNotice:(NSButton *)sender {
     [[NSUserDefaults standardUserDefaults] setBool:sender.state==NSControlStateValueOn forKey:@"ShowDockNotice"];
@@ -1023,7 +1023,7 @@ static void powerInterestChanged(void *context,io_service_t service,natural_t me
             discoveries, rejectedAddresses, matchingDiscoveries);
         discoverySummaryLogged = YES;
     }
-    NSString *state = pairingPending?@"等待系统完成笔配对":@"等待稳定的笔状态";
+    NSString *state = pairingPending?@"Waiting for system to finish pairing":@"Waiting for stable pen status";
     const BOOL idleUndockedUnpaired = !in.connected && !in.paired && !in.docked;
     if (action == PenUnavailable || action == PenExpired || !in.powered || idleUndockedUnpaired) [self stopSession];
     if (action == PenConnected && central.isScanning) [central stopScan];
@@ -1043,42 +1043,42 @@ static void powerInterestChanged(void *context,io_service_t service,natural_t me
             [central connectPeripheral:target options:nil];
         }
     }
-    if (!snapshot.count) state = @"系统尚未提供笔电源状态";
-    else if (!automatic) state = @"只读观察笔状态，未启用蓝牙连接";
-    else if (!bluetooth || !central) state = @"当前系统蓝牙接口不兼容";
-    else if (central.state == CBManagerStateUnauthorized) state = @"请在系统设置中允许蓝牙访问";
-    else if (central.state == CBManagerStateUnsupported) state = @"系统 BLE 服务不可用";
-    else if (in.connected) state = [health[@"input_access"] isEqual:@0] && number(health,@"running") && !number(health,@"bridge_error") ? @"笔已连接" : @"笔已连接，笔压服务未就绪";
-    else if(in.docked && !freshPhysicalIdentity && !in.paired) state=@"已检测磁吸，等待笔身份；请贴回充电位置";
-    else if (idleUndockedUnpaired) { state = @"未配对，磁吸触控笔后自动配对"; manualPairing = NO; }
-    else if (action == PenUnavailable) { state = @"笔地址不可用或状态已过期"; manualPairing = NO; }
-    else if (!in.powered) state = @"等待系统蓝牙开启";
-    else if (action == PenExpired) state = in.docked?@"连接暂未完成，磁吸期间稍后自动重试":@"等待重新磁吸后自动连接";
-    else if (manualPairing) state = @"需要在系统蓝牙设置中确认配对";
+    if (!snapshot.count) state = @"Pen power telemetry not yet available";
+    else if (!automatic) state = @"Read-only monitoring (Bluetooth disabled)";
+    else if (!bluetooth || !central) state = @"Incompatible system Bluetooth API";
+    else if (central.state == CBManagerStateUnauthorized) state = @"Allow Bluetooth access in System Settings";
+    else if (central.state == CBManagerStateUnsupported) state = @"System BLE service unavailable";
+    else if (in.connected) state = [health[@"input_access"] isEqual:@0] && number(health,@"running") && !number(health,@"bridge_error") ? @"Pen connected" : @"Pen connected (pressure service not ready)";
+    else if(in.docked && !freshPhysicalIdentity && !in.paired) state=@"Dock detected; reseat pen on charger to read ID";
+    else if (idleUndockedUnpaired) { state = @"Not paired — attach pen to dock to auto-pair"; manualPairing = NO; }
+    else if (action == PenUnavailable) { state = @"Pen address unavailable or stale"; manualPairing = NO; }
+    else if (!in.powered) state = @"Waiting for Bluetooth to turn on";
+    else if (action == PenExpired) state = in.docked?@"Connection timed out; retrying while docked":@"Attach pen to dock to reconnect";
+    else if (manualPairing) state = @"Confirm pairing in Bluetooth Settings";
     else if (action == PenScan) {
         failure = nil;
-        state = @"正在寻找磁吸检测到的笔";
+        state = @"Searching for docked pen…";
         if (!central.isScanning) [central scanForPeripheralsWithServices:nil options:nil];
     } else if (action == PenConnect) {
         failure = nil;
         if (central.isScanning) [central stopScan];
         if (target.state==CBPeripheralStateConnected && !in.paired && !pairingPending && in.docked) {
-            state=@"正在自动配对磁吸检测到的笔";
+            state=@"Auto-pairing docked pen…";
             ownsConnection=YES;pairingPending=YES;
             [central connectPeripheral:target options:nil];[pairing pairPeer:target];
         } else if (target.state==CBPeripheralStateConnected && in.paired && device) {
-            state = @"已配对，正在请求系统 HID 连接";
+            state = @"Paired; requesting HID connection…";
             [bluetooth connectDevice:device]; profileRequested = YES;
         } else if (target && !ownsConnection && !pairingPending) {
-            state = @"正在建立笔的 BLE 连接";
+            state = @"Connecting BLE link…";
             ownsConnection = YES; [central connectPeripheral:target options:nil];
         }
-    } else if (pairingPending) state = pairingConsentSent ? @"已确认本机磁吸笔，等待系统完成配对" : @"等待系统配对结果";
-    else if (profileRequested) state = @"已配对，等待系统 HID 接入";
-    else if (ownsConnection) state = @"正在建立笔的 BLE 连接";
-    else if (central.isScanning) state = @"正在寻找磁吸检测到的笔";
+    } else if (pairingPending) state = pairingConsentSent ? @"Confirmed docked pen; finishing pairing…" : @"Waiting for pairing result…";
+    else if (profileRequested) state = @"Paired; waiting for HID input…";
+    else if (ownsConnection) state = @"Connecting BLE link…";
+    else if (central.isScanning) state = @"Searching for docked pen…";
     if (failure.length && (action == PenExpired || manualPairing))
-        state = [state stringByAppendingFormat:@"：%@", failure];
+        state = [state stringByAppendingFormat:@": %@", failure];
     if (![state isEqualToString:lastState]) {
         fprintf(stderr, "xiaomi-pen-status: %s\n", state.UTF8String); lastState = state;
     }
@@ -1088,8 +1088,8 @@ static void powerInterestChanged(void *context,io_service_t service,natural_t me
         if (activeConnecting) {
             pairingToastActive = YES;
             if (!dockCapsule) dockCapsule = [PenDockCapsule new];
-            NSString *badge = pairingPending ? @"配对中" : profileRequested ? @"连接中" : @"搜索中";
-            NSString *title = pairingPending ? @"正在配对触控笔" : @"正在连接触控笔";
+            NSString *badge = pairingPending ? @"Pairing" : profileRequested ? @"Linking" : @"Scanning";
+            NSString *title = pairingPending ? @"Pairing Focus Pen" : @"Connecting Focus Pen";
             [dockCapsule showStatusTitle:title detail:state badge:badge
                 accent:[NSColor colorWithRed:0.32 green:0.70 blue:1.0 alpha:1.0]
                 symbolName:@"dot.radiowaves.left.and.right" autoDismiss:0];
@@ -1097,8 +1097,8 @@ static void powerInterestChanged(void *context,io_service_t service,natural_t me
             pairingToastActive = NO;
             if (!dockCapsule) dockCapsule = [PenDockCapsule new];
             NSNumber *bat = dockNoticeBattery(snapshot, now);
-            NSString *badge = bat ? [NSString stringWithFormat:@"%@%%", bat] : @"已连接";
-            [dockCapsule showStatusTitle:@"触控笔已连接" detail:@"笔压与按键已就绪" badge:badge
+            NSString *badge = bat ? [NSString stringWithFormat:@"%@%%", bat] : @"Linked";
+            [dockCapsule showStatusTitle:@"Focus Pen Connected" detail:@"Pressure & buttons ready" badge:badge
                 accent:[NSColor colorWithRed:0.32 green:0.94 blue:0.54 alpha:1.0]
                 symbolName:@"checkmark.circle.fill" autoDismiss:2.8];
         } else if (pairingToastActive && idleUndockedUnpaired) {
@@ -1106,7 +1106,7 @@ static void powerInterestChanged(void *context,io_service_t service,natural_t me
             [dockCapsule dismiss];
         } else if (pairingToastActive && (action == PenExpired || action == PenUnavailable || manualPairing)) {
             pairingToastActive = NO;
-            if (dockCapsule) [dockCapsule showStatusTitle:@"触控笔暂未连接" detail:state badge:@"重试"
+            if (dockCapsule) [dockCapsule showStatusTitle:@"Pen Not Connected" detail:state badge:@"Retry"
                 accent:[NSColor colorWithRed:1.0 green:0.62 blue:0.28 alpha:1.0]
                 symbolName:@"exclamationmark.circle" autoDismiss:2.5];
         }
@@ -1117,49 +1117,49 @@ static void powerInterestChanged(void *context,io_service_t service,natural_t me
     const PenBatteryState bat = resolvedBattery(snapshot, in.docked, fresh, bleLinkLive, bleBatteryPercent);
     NSString *powerPeerId = target.identifier.UUIDString ?: (targetAddress ? addressText(targetAddress) : nil);
     [self publishAccessoryPower:bat peerId:powerPeerId];
-    NSString *batteryTitle = !bat.has_percent ? @"电量未知" :
-        bat.charging == 1 ? [NSString stringWithFormat:@"笔电量 %u%%（充电中）", bat.percent] :
-        bat.from_ble ? [NSString stringWithFormat:@"笔电量 %u%%（蓝牙）", bat.percent] :
-        [NSString stringWithFormat:@"笔电量 %u%%", bat.percent];
+    NSString *batteryTitle = !bat.has_percent ? @"Battery unknown" :
+        bat.charging == 1 ? [NSString stringWithFormat:@"Pen Battery %u%% (Charging)", bat.percent] :
+        bat.from_ble ? [NSString stringWithFormat:@"Pen Battery %u%% (BLE)", bat.percent] :
+        [NSString stringWithFormat:@"Pen Battery %u%%", bat.percent];
     if(![batteryRow.title isEqual:batteryTitle])batteryRow.title=batteryTitle;
     const uint32_t placement = (1u << 5) | (1u << 6) | (1u << 8);
     const BOOL placementKnown = fresh && (number(snapshot, @"ValidMask") & placement) == placement &&
         [snapshot[@"Hall3"] isKindOfClass:[NSNumber class]] && [snapshot[@"Hall4"] isKindOfClass:[NSNumber class]] &&
         [snapshot[@"PlaceError"] isKindOfClass:[NSNumber class]] && number(snapshot, @"Hall3") <= 1 && number(snapshot, @"Hall4") <= 1;
-    NSString *placementTitle = !placementKnown ? @"磁吸状态未知" : number(snapshot, @"PlaceError") ? @"磁吸放置异常" : in.docked ? @"已磁吸" : @"已取下";
+    NSString *placementTitle = !placementKnown ? @"Dock state unknown" : number(snapshot, @"PlaceError") ? @"Dock alignment error" : in.docked ? @"Docked" : @"Detached";
     if(![placementRow.title isEqual:placementTitle])placementRow.title=placementTitle;
-    NSString *tooltip=[NSString stringWithFormat:@"Xiaomi Pen · %@ · %@",state,batteryRow.title?:@"电量未知"];
+    NSString *tooltip=[NSString stringWithFormat:@"Xiaomi Pen · %@ · %@",state,batteryRow.title?:@"Battery unknown"];
     if(![item.button.toolTip isEqual:tooltip])item.button.toolTip=tooltip;
     NSString *menuTitle=bat.has_percent && [[NSUserDefaults standardUserDefaults] boolForKey:@"ShowBattery"]?
         [NSString stringWithFormat:@" %u%%",bat.percent]:@"";
     if(![item.button.title isEqual:menuTitle])item.button.title=menuTitle;
     if(!panelVisible)return; // No offscreen labels, progress or layout work.
     if(![connectionDetail.stringValue isEqual:state])connectionDetail.stringValue=state;
-    NSString *service=@"笔压服务尚未提供状态；升级服务后可查看实时笔压。";
+    NSString *service=@"Pressure service status unavailable; update service for live pressure.";
     if(health.count) {
         const BOOL kernelIntake=number(health,@"kernel_intake")!=0;
-        if(health[@"input_access"] && number(health,@"input_access"))service=@"旧版服务需要输入监控权限；请升级为内核直收版本。";
-        else if(number(health,@"input_result"))service=@"笔压服务无法打开输入。";
-        else if(!number(health,@"running"))service=@"笔压服务已停止。";
-        else if(number(health,@"bridge_error"))service=@"笔压服务正在运行，但内核遥测暂不可用。";
-        else if(kernelIntake)service=number(health,@"reports")?@"内核直收笔压运行中（无需输入监控）。":@"内核直收已就绪，等待笔输入（无需输入监控）。";
-        else service=number(health,@"reports")?@"笔压服务正在接收输入。":@"笔压服务已就绪，等待笔输入。";
+        if(health[@"input_access"] && number(health,@"input_access"))service=@"Legacy service requires Input Monitoring; update to kernel intake.";
+        else if(number(health,@"input_result"))service=@"Pressure service could not open input.";
+        else if(!number(health,@"running"))service=@"Pressure service stopped.";
+        else if(number(health,@"bridge_error"))service=@"Pressure service running, but kernel telemetry is unavailable.";
+        else if(kernelIntake)service=number(health,@"reports")?@"Kernel direct pressure active (no Input Monitoring needed).":@"Kernel direct intake ready; waiting for pen input.";
+        else service=number(health,@"reports")?@"Pressure service receiving input.":@"Pressure service ready; waiting for pen input.";
     }
-    if(!number(health,@"input_access") && number(health,@"devices") && number(health,@"keymap_error"))service=@"笔压可用；侧键配置尚未就绪，请松开侧键等待。";
+    if(!number(health,@"input_access") && number(health,@"devices") && number(health,@"keymap_error"))service=@"Pressure ready; side button config pending — release buttons.";
     if(![serviceDetail.stringValue isEqual:service])serviceDetail.stringValue=service;
-    NSString *batteryPanel = !bat.has_percent ? @"电量  等待磁吸或蓝牙连接后读取。" :
-        bat.charging == 1 ? [NSString stringWithFormat:@"电量  %u%%（磁吸充电中）", bat.percent] :
-        bat.from_ble ? [NSString stringWithFormat:@"电量  %u%%（蓝牙实时）", bat.percent] :
-        [NSString stringWithFormat:@"电量  %u%%", bat.percent];
+    NSString *batteryPanel = !bat.has_percent ? @"Battery: waiting for dock or BLE connection." :
+        bat.charging == 1 ? [NSString stringWithFormat:@"Battery: %u%% (Magnetic Charging)", bat.percent] :
+        bat.from_ble ? [NSString stringWithFormat:@"Battery: %u%% (BLE Live)", bat.percent] :
+        [NSString stringWithFormat:@"Battery: %u%%", bat.percent];
     panelText(batteryDetail,batteryPanel);
-    panelText(placementDetail,placementRow.title?:@"磁吸状态未知");
+    panelText(placementDetail,placementRow.title?:@"Dock state unknown");
     uint64_t reportTime=number(health,@"last_report_ms");
     unsigned pressure=reportTime && now>=reportTime && now-reportTime<=500 && number(health,@"running")?(unsigned)number(health,@"pressure"):0;
     if(pressureBar.doubleValue!=pressure)pressureBar.doubleValue=pressure;
-    panelText(pressureValue,health.count?[NSString stringWithFormat:@"%u / 8191",pressure]:@"等待笔压服务");
+    panelText(pressureValue,health.count?[NSString stringWithFormat:@"%u / 8191",pressure]:@"Waiting for pressure service");
     unsigned buttonMask=(unsigned)number(health,@"buttons");
-    panelText(buttonDetail,health.count?[NSString stringWithFormat:@"侧键 A（笔尖）：%@   侧键 B（笔尾）：%@   焦点键：%@",
-        buttonMask&1?@"按下":@"松开",buttonMask&2?@"按下":@"松开",buttonMask&4?@"按下":@"松开"]:@"按键输入：等待服务");
+    panelText(buttonDetail,health.count?[NSString stringWithFormat:@"Side A (Tip): %@   Side B (Tail): %@   Focus: %@",
+        buttonMask&1?@"Pressed":@"Released",buttonMask&2?@"Pressed":@"Released",buttonMask&4?@"Pressed":@"Released"]:@"Buttons: waiting for service");
 }
 @end
 int main(int argc, const char **argv) { @autoreleasepool {

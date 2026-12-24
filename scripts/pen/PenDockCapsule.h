@@ -23,7 +23,7 @@
 @end
 
 @implementation PenDockCapsule
-static const CGFloat kPenPillFullW = 312.0;
+static const CGFloat kPenPillFullW = 332.0;
 static const CGFloat kPenPillFullH = 58.0;
 static const CGFloat kPenPillCompactW = 136.0;
 static const CGFloat kPenPillCompactH = 34.0;
@@ -60,20 +60,20 @@ static const CGFloat kPenPillCompactH = 34.0;
         symbol.autoresizingMask = NSViewMaxXMargin | NSViewMinYMargin | NSViewMaxYMargin;
 
         headline = [NSTextField labelWithString:@""];
-        headline.frame = NSMakeRect(56, 29, 174, 20);
+        headline.frame = NSMakeRect(56, 29, 184, 20);
         headline.font = [NSFont systemFontOfSize:14.5 weight:NSFontWeightSemibold];
         headline.textColor = NSColor.whiteColor;
         headline.lineBreakMode = NSLineBreakByTruncatingTail;
         headline.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
 
         detail = [NSTextField labelWithString:@""];
-        detail.frame = NSMakeRect(56, 11, 174, 16);
+        detail.frame = NSMakeRect(56, 11, 184, 16);
         detail.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightRegular];
         detail.textColor = [NSColor colorWithWhite:0.74 alpha:1.0];
         detail.lineBreakMode = NSLineBreakByTruncatingTail;
         detail.autoresizingMask = NSViewWidthSizable | NSViewMaxYMargin;
 
-        badgeView = [[NSView alloc] initWithFrame:NSMakeRect(kPenPillFullW - 76, 16, 62, 26)];
+        badgeView = [[NSView alloc] initWithFrame:NSMakeRect(kPenPillFullW - 86, 16, 72, 26)];
         badgeView.wantsLayer = YES;
         badgeView.layer.cornerRadius = 13.0;
         badgeView.layer.cornerCurve = kCACornerCurveContinuous;
@@ -81,9 +81,9 @@ static const CGFloat kPenPillCompactH = 34.0;
         badgeView.autoresizingMask = NSViewMinXMargin | NSViewMinYMargin | NSViewMaxYMargin;
 
         badgeLabel = [NSTextField labelWithString:@""];
-        badgeLabel.frame = NSMakeRect(0, 4, 62, 18);
+        badgeLabel.frame = NSMakeRect(0, 4, 72, 18);
         badgeLabel.alignment = NSTextAlignmentCenter;
-        badgeLabel.font = [NSFont monospacedDigitSystemFontOfSize:12.5 weight:NSFontWeightSemibold];
+        badgeLabel.font = [NSFont monospacedDigitSystemFontOfSize:12.0 weight:NSFontWeightSemibold];
         badgeLabel.textColor = [NSColor colorWithRed:0.30 green:0.92 blue:0.52 alpha:1.0];
         [badgeView addSubview:badgeLabel];
 
@@ -108,7 +108,7 @@ static const CGFloat kPenPillCompactH = 34.0;
 
 - (void)applyBadgeForDocked:(BOOL)docked battery:(NSNumber *)battery {
     if (!docked) {
-        badgeLabel.stringValue = @"就绪";
+        badgeLabel.stringValue = @"Ready";
         badgeLabel.textColor = [NSColor colorWithWhite:0.85 alpha:1.0];
         badgeView.layer.backgroundColor = [NSColor colorWithWhite:1.0 alpha:0.12].CGColor;
         symbol.contentTintColor = NSColor.whiteColor;
@@ -168,16 +168,16 @@ static const CGFloat kPenPillCompactH = 34.0;
 
 - (void)configureDocked:(BOOL)docked battery:(NSNumber *)battery {
     attached = docked;
-    headline.stringValue = docked ? @"触控笔已吸附" : @"触控笔已取出";
+    headline.stringValue = docked ? @"Focus Pen Attached" : @"Focus Pen Detached";
     symbol.image = [NSImage imageWithSystemSymbolName:docked ? @"pencil.tip.crop.circle.badge.plus" : @"pencil.tip"
-                              accessibilityDescription:@"触控笔"];
-    detail.stringValue = docked ? (battery ? @"磁吸充电中" : @"正在读取电量…") : @"已离开磁吸位置";
+                              accessibilityDescription:@"Focus Pen"];
+    detail.stringValue = docked ? (battery ? @"Magnetic Charging" : @"Reading battery…") : @"Removed from dock";
     [self applyBadgeForDocked:docked battery:battery];
 }
 
 - (void)updateBattery:(NSNumber *)battery {
     if (!self.visible || !attached || !battery) return;
-    if (![detail.stringValue isEqual:@"磁吸充电中"]) detail.stringValue = @"磁吸充电中";
+    if (![detail.stringValue isEqual:@"Magnetic Charging"]) detail.stringValue = @"Magnetic Charging";
     [self applyBadgeForDocked:YES battery:battery];
 }
 
@@ -187,7 +187,7 @@ static const CGFloat kPenPillCompactH = 34.0;
     attached = NO;
     headline.stringValue = title ?: @"";
     detail.stringValue = subtitle ?: @"";
-    symbol.image = [NSImage imageWithSystemSymbolName:symbolName ?: @"pencil.tip" accessibilityDescription:@"触控笔"];
+    symbol.image = [NSImage imageWithSystemSymbolName:symbolName ?: @"pencil.tip" accessibilityDescription:@"Focus Pen"];
     NSColor *tint = accent ?: [NSColor colorWithRed:0.30 green:0.68 blue:1.0 alpha:1.0];
     symbol.contentTintColor = tint;
     badgeLabel.stringValue = badge ?: @"";

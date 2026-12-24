@@ -13,7 +13,7 @@ private struct PenDockLiveActivityWidget: Widget {
                     .font(.system(size: 24, weight: .semibold))
                     .foregroundStyle(.primary)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(context.state.docked ? "触控笔已吸附" : "触控笔已取出")
+                    Text(context.state.docked ? "Focus Pen Attached" : "Focus Pen Detached")
                         .font(.headline)
                     Text(detailText(for: context.state))
                         .font(.subheadline)
@@ -42,7 +42,7 @@ private struct PenDockLiveActivityWidget: Widget {
                 }
                 DynamicIslandExpandedRegion(.bottom) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(context.state.docked ? "触控笔已吸附" : "触控笔已取出")
+                        Text(context.state.docked ? "Focus Pen Attached" : "Focus Pen Detached")
                             .font(.headline)
                         Text(detailText(for: context.state))
                             .font(.caption)
@@ -57,7 +57,7 @@ private struct PenDockLiveActivityWidget: Widget {
                     Text("\(context.state.battery)%")
                         .monospacedDigit()
                 } else {
-                    Text(context.state.docked ? "已吸附" : "已取出")
+                    Text(context.state.docked ? "Docked" : "Ready")
                 }
             } minimal: {
                 Image(systemName: "pencil.tip")
@@ -67,9 +67,9 @@ private struct PenDockLiveActivityWidget: Widget {
 
     private func detailText(for state: PenDockAttributes.ContentState) -> String {
         if !state.docked {
-            return "已离开磁吸位置"
+            return "Removed from dock"
         }
-        return state.battery >= 0 ? "电量 \(state.battery)%" : "正在读取电量…"
+        return state.battery >= 0 ? "Battery \(state.battery)%" : "Reading battery…"
     }
 }
 

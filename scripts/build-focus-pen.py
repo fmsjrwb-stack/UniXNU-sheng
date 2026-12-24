@@ -168,7 +168,7 @@ def main():
                 CFBundlePackageType='APPL', CFBundleVersion='6', CFBundleShortVersionString='0.6',
                 CFBundleIconFile='AppIcon', NSHighResolutionCapable=True,
                 LSMinimumSystemVersion='27.0', LSUIElement=True,
-                NSBluetoothAlwaysUsageDescription='连接磁吸位置检测到的小米焦点触控笔，接收笔压和按键。')
+                NSBluetoothAlwaysUsageDescription='Connects to the magnetically docked Xiaomi Focus Pen to receive pressure and button input.')
     if live_activity_enabled:
         info['NSSupportsLiveActivities'] = True
     (app / 'Contents/Info.plist').write_bytes(plistlib.dumps(info))

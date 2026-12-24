@@ -231,21 +231,26 @@ jobs:
             TOOLS_PREFIX="$(pwd)/intel-tools"
             mkdir -p "$TOOLS_PREFIX/bin" "$TOOLS_PREFIX/src" "$TOOLS_PREFIX/llvm" "$TOOLS_PREFIX/glslang"
 
-            echo "==> Fetching prebuilt LLVM + LLD 19.1.7 (macOS x86_64)"
+            echo "==> Using preinstalled llvm@20 for Mach-O tools and fetching prebuilt LLVM/LLD 19.1.7 for lld-link"
+            LLVM20_PREFIX="$(brew --prefix llvm@20)"
+            [ -x "$LLVM20_PREFIX/bin/llvm-objcopy" ] || { echo "missing preinstalled llvm@20 at $LLVM20_PREFIX" >&2; exit 1; }
             curl -fsSL --retry 3 --retry-delay 5 "https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/LLVM-19.1.7-macOS-X64.tar.xz" \
               | tar -xJ -C "$TOOLS_PREFIX/llvm" --strip-components=1 \
                   --exclude='*.a' --exclude='*lldb*' --exclude='*clangd*' --exclude='*clang-tidy*' --exclude='*/share/*'
+            # EDK2 (CLANG_BIN) uses matching LLVM 19.1.7 clang + lld-link; XNU/Mach-O tools use llvm@20 (20.1.8, supports Mach-O --globalize-symbol).
             LLVM_PREFIX="$TOOLS_PREFIX/llvm"
             LLD_PREFIX="$TOOLS_PREFIX/llvm"
-            # Populate /usr/local/opt/{llvm,lld} so UniXNU's EXTRA_BIN / toolchain_path() find every LLVM/LLD tool.
             if [ -w "/usr/local/opt" ]; then
-              ln -sfn "$LLVM_PREFIX" /usr/local/opt/llvm
+              ln -sfn "$LLVM20_PREFIX" /usr/local/opt/llvm
               ln -sfn "$LLD_PREFIX" /usr/local/opt/lld
             fi
-            # Expose non-compiler LLVM/LLD utilities (NOT clang/clang++/ld) on PATH so Xcode clang stays default for XNU/macOS.
+            # Expose non-compiler LLVM 20 utilities + lld (NOT clang/clang++/ld) on PATH so Xcode clang stays default for XNU/macOS.
             for tool in llvm-nm llvm-objcopy llvm-objdump llvm-ar llvm-as llvm-dis llvm-ranlib \
-                        llvm-readelf llvm-readobj llvm-strip llvm-size llvm-symbolizer llvm-lib llvm-rc lld-link ld.lld; do
-              [ -x "$LLVM_PREFIX/bin/$tool" ] && ln -sf "$LLVM_PREFIX/bin/$tool" "$TOOLS_PREFIX/bin/$tool"
+                        llvm-readelf llvm-readobj llvm-strip llvm-size llvm-symbolizer llvm-lib llvm-rc; do
+              [ -x "$LLVM20_PREFIX/bin/$tool" ] && ln -sf "$LLVM20_PREFIX/bin/$tool" "$TOOLS_PREFIX/bin/$tool"
+            done
+            for tool in lld-link ld.lld; do
+              [ -x "$LLD_PREFIX/bin/$tool" ] && ln -sf "$LLD_PREFIX/bin/$tool" "$TOOLS_PREFIX/bin/$tool"
             done
 
             echo "==> Fetching prebuilt ipsw (macOS x86_64) and glslang (macOS universal)"
@@ -333,6 +338,10 @@ jobs:
             for t in llvm-nm llvm-objcopy llvm-objdump; do
               command -v "$t" >/dev/null || { echo "missing x86_64 PATH tool: $t"; ok=0; }
             done
+            # Smoke-test Mach-O --globalize-symbol support (requires LLVM 20+).
+            echo 'static void f(void) {}' | clang -x c -c - -o /tmp/objcopy_test.o
+            /usr/local/opt/llvm/bin/llvm-objcopy --globalize-symbol=_f /tmp/objcopy_test.o /tmp/objcopy_test_out.o
+            rm -f /tmp/objcopy_test.o /tmp/objcopy_test_out.o
           fi
           [ "$ok" = 1 ]
 

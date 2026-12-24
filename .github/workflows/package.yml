@@ -189,37 +189,44 @@ jobs:
             mkdir -p "$TOOLS_PREFIX/bin" "$TOOLS_PREFIX/src" "$TOOLS_PREFIX/llvm" "$TOOLS_PREFIX/glslang"
 
             echo "==> Fetching prebuilt LLVM + LLD 19.1.7 (macOS x86_64)"
-            curl -fsSL "https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/LLVM-19.1.7-macOS-X64.tar.xz" \
+            curl -fsSL --retry 3 --retry-delay 5 "https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/LLVM-19.1.7-macOS-X64.tar.xz" \
               | tar -xJ -C "$TOOLS_PREFIX/llvm" --strip-components=1 \
                   --exclude='*.a' --exclude='*lldb*' --exclude='*clangd*' --exclude='*clang-tidy*' --exclude='*/share/*'
             LLVM_PREFIX="$TOOLS_PREFIX/llvm"
             LLD_PREFIX="$TOOLS_PREFIX/llvm"
-            # Expose only llvm-objcopy/llvm-as (NOT clang) on PATH so Xcode clang compiles XNU/macOS cleanly.
-            ln -sf "$LLVM_PREFIX/bin/llvm-objcopy" "$TOOLS_PREFIX/bin/llvm-objcopy"
-            [ -x "$LLVM_PREFIX/bin/llvm-as" ] && ln -sf "$LLVM_PREFIX/bin/llvm-as" "$TOOLS_PREFIX/bin/llvm-as"
+            # Populate /usr/local/opt/{llvm,lld} so UniXNU's EXTRA_BIN / toolchain_path() find every LLVM/LLD tool.
+            if [ -w "/usr/local/opt" ]; then
+              ln -sfn "$LLVM_PREFIX" /usr/local/opt/llvm
+              ln -sfn "$LLD_PREFIX" /usr/local/opt/lld
+            fi
+            # Expose non-compiler LLVM/LLD utilities (NOT clang/clang++/ld) on PATH so Xcode clang stays default for XNU/macOS.
+            for tool in llvm-nm llvm-objcopy llvm-objdump llvm-ar llvm-as llvm-dis llvm-ranlib \
+                        llvm-readelf llvm-readobj llvm-strip llvm-size llvm-symbolizer llvm-lib llvm-rc lld-link ld.lld; do
+              [ -x "$LLVM_PREFIX/bin/$tool" ] && ln -sf "$LLVM_PREFIX/bin/$tool" "$TOOLS_PREFIX/bin/$tool"
+            done
 
             echo "==> Fetching prebuilt ipsw (macOS x86_64) and glslang (macOS universal)"
-            curl -fsSL "https://github.com/blacktop/ipsw/releases/download/v3.1.763/ipsw_3.1.763_macOS_x86_64.tar.gz" \
+            curl -fsSL --retry 3 --retry-delay 5 "https://github.com/blacktop/ipsw/releases/download/v3.1.763/ipsw_3.1.763_macOS_x86_64.tar.gz" \
               | tar -xz -C "$TOOLS_PREFIX/src"
             install -m 755 "$(find "$TOOLS_PREFIX/src" -type f -name ipsw | head -n 1)" "$TOOLS_PREFIX/bin/ipsw"
-            curl -fsSL "https://github.com/KhronosGroup/glslang/releases/download/16.7.0/glslang-16.7.0-macos-universal-release.tar.gz" \
+            curl -fsSL --retry 3 --retry-delay 5 "https://github.com/KhronosGroup/glslang/releases/download/16.7.0/glslang-16.7.0-macos-universal-release.tar.gz" \
               | tar -xz -C "$TOOLS_PREFIX/glslang"
             GLSLANG_BIN="$TOOLS_PREFIX/glslang/bin"
 
             echo "==> Building unifdef, bison, mtools, and dtc from source"
             (
               cd "$TOOLS_PREFIX/src"
-              curl -fsSL "https://dotat.at/prog/unifdef/unifdef-2.12.tar.gz" | tar -xz
+              curl -fsSL --retry 3 --retry-delay 5 "https://dotat.at/prog/unifdef/unifdef-2.12.tar.gz" | tar -xz
               make -C unifdef-2.12 unifdef
               install -m 755 unifdef-2.12/unifdef "$TOOLS_PREFIX/bin/unifdef"
 
-              curl -fsSL "https://ftp.gnu.org/gnu/bison/bison-3.8.2.tar.xz" | tar -xJ
+              curl -fsSL --retry 3 --retry-delay 5 "https://ftp.gnu.org/gnu/bison/bison-3.8.2.tar.xz" | tar -xJ
               (cd bison-3.8.2 && ./configure --prefix="$TOOLS_PREFIX" --disable-nls >/dev/null && make -j4 >/dev/null && make MAKEINFO=true install >/dev/null)
 
-              curl -fsSL "https://ftp.gnu.org/gnu/mtools/mtools-4.0.50.tar.gz" | tar -xz
+              curl -fsSL --retry 3 --retry-delay 5 "https://ftp.gnu.org/gnu/mtools/mtools-4.0.50.tar.gz" | tar -xz
               (cd mtools-4.0.50 && ./configure --prefix="$TOOLS_PREFIX" --without-x >/dev/null && make -j4 mtools >/dev/null && install -m 755 mtools "$TOOLS_PREFIX/bin/mtools" && make install-links >/dev/null)
 
-              curl -fsSL "https://mirrors.edge.kernel.org/pub/software/utils/dtc/dtc-1.7.2.tar.xz" | tar -xJ
+              curl -fsSL --retry 3 --retry-delay 5 "https://mirrors.edge.kernel.org/pub/software/utils/dtc/dtc-1.7.2.tar.xz" | tar -xJ
               (cd dtc-1.7.2 && PATH="$TOOLS_PREFIX/bin:$PATH" make -j4 NO_PYTHON=1 NO_YAML=1 EXTRA_CFLAGS="-Wno-error" LIBFDT_dep=libfdt/libfdt.a dtc fdtget fdtput >/dev/null && install -m 755 dtc fdtget fdtput "$TOOLS_PREFIX/bin/")
             )
             rm -rf "$TOOLS_PREFIX/src"
@@ -279,6 +286,11 @@ jobs:
           for t in lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy; do
             [ -x "$TOOLCHAIN_DIR/$t" ] || { echo "missing LLVM tool: $t"; ok=0; }
           done
+          if [ "$(uname -m)" = "x86_64" ]; then
+            for t in llvm-nm llvm-objcopy llvm-objdump; do
+              command -v "$t" >/dev/null || { echo "missing x86_64 PATH tool: $t"; ok=0; }
+            done
+          fi
           [ "$ok" = 1 ]
 
       - name: platform seed
@@ -379,7 +391,16 @@ jobs:
           if [ "$USES_SEED" = true ] && [ "$INIT_DATA" = true ]; then
             args+=(--init-data)
           fi
-          scripts/package.sh "${args[@]}"
+          set -o pipefail
+          if ! scripts/package.sh "${args[@]}" 2>&1 | tee /tmp/package.log; then
+            python3 - <<'PY'
+          from pathlib import Path
+          lines = Path('/tmp/package.log').read_text(errors='replace').splitlines()
+          tail = '\n'.join(lines[-35:]).replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
+          print(f'::error title=package.sh failure::{tail}')
+          PY
+            exit 1
+          fi
           grep -Fq 'static const char wanted[] = "linux";' drivers/ShengUfs/RootLayout.h || {
             echo "ERROR: RootLayout.h was reverted away from linux!" >&2
             exit 1

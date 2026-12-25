@@ -601,6 +601,7 @@ private final class TouchKeyboardController: NSObject, NSApplicationDelegate {
 
     private var pollTimer: Timer?
     private var globalMouseMonitor: Any?
+    private var displayAsleep: Bool = false
 
     private var autoPopupEnabled: Bool {
         get {
@@ -625,10 +626,21 @@ private final class TouchKeyboardController: NSObject, NSApplicationDelegate {
         // Prompt once on first launch if Accessibility isn't granted yet so auto-popup works out of the box.
         let trusted = SystemInspector.isAccessibilityTrusted(prompt: true)
         updateStatusMenu(trusted: trusted)
+        startPollTimer()
+    }
 
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+    private func startPollTimer() {
+        guard pollTimer == nil else { return }
+        let timer = Timer.scheduledTimer(withTimeInterval: 0.85, repeats: true) { [weak self] _ in
             self?.evaluateFocusState()
         }
+        timer.tolerance = 0.25
+        pollTimer = timer
+    }
+
+    private func stopPollTimer() {
+        pollTimer?.invalidate()
+        pollTimer = nil
     }
 
     private func buildStatusMenu() {
@@ -844,10 +856,35 @@ private final class TouchKeyboardController: NSObject, NSApplicationDelegate {
     }
 
     private func installObservers() {
-        NSWorkspace.shared.notificationCenter.addObserver(
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        wsCenter.addObserver(
             self,
             selector: #selector(appChanged),
             name: NSWorkspace.didActivateApplicationNotification,
+            object: nil
+        )
+        wsCenter.addObserver(
+            self,
+            selector: #selector(handleDisplaySleep),
+            name: NSWorkspace.screensDidSleepNotification,
+            object: nil
+        )
+        wsCenter.addObserver(
+            self,
+            selector: #selector(handleDisplaySleep),
+            name: NSWorkspace.willSleepNotification,
+            object: nil
+        )
+        wsCenter.addObserver(
+            self,
+            selector: #selector(handleDisplayWake),
+            name: NSWorkspace.screensDidWakeNotification,
+            object: nil
+        )
+        wsCenter.addObserver(
+            self,
+            selector: #selector(handleDisplayWake),
+            name: NSWorkspace.didWakeNotification,
             object: nil
         )
         NotificationCenter.default.addObserver(
@@ -858,11 +895,11 @@ private final class TouchKeyboardController: NSObject, NSApplicationDelegate {
         )
         // Re-check focus right after any tap/click outside our keyboard so re-tapping a text box pops it back up.
         globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseUp]) { [weak self] _ in
-            guard let self = self else { return }
+            guard let self = self, !self.displayAsleep else { return }
             let loc = NSEvent.mouseLocation
             if self.panelShown && self.panel.frame.contains(loc) { return }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.07) { [weak self] in
-                guard let self = self else { return }
+                guard let self = self, !self.displayAsleep else { return }
                 if self.autoPopupEnabled && SystemInspector.isEditableTextFocused() {
                     self.manualDismissed = false
                 }
@@ -871,7 +908,20 @@ private final class TouchKeyboardController: NSObject, NSApplicationDelegate {
         }
     }
 
+    @objc private func handleDisplaySleep() {
+        displayAsleep = true
+        stopPollTimer()
+        if panelShown { hidePanel() }
+    }
+
+    @objc private func handleDisplayWake() {
+        displayAsleep = false
+        startPollTimer()
+        evaluateFocusState()
+    }
+
     @objc private func appChanged() {
+        guard !displayAsleep else { return }
         manualDismissed = false
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
             self?.evaluateFocusState()
@@ -886,8 +936,9 @@ private final class TouchKeyboardController: NSObject, NSApplicationDelegate {
     }
 
     private func evaluateFocusState() {
+        guard !displayAsleep else { return }
         let trusted = SystemInspector.isAccessibilityTrusted(prompt: false)
-        let coverAttached = SystemInspector.isPhysicalKeyboardCoverAttached()
+        let coverAttached = hideWhenCoverAttached ? SystemInspector.isPhysicalKeyboardCoverAttached() : false
         updateStatusMenu(trusted: trusted, coverAttached: coverAttached)
 
         if manualShowOverride {

@@ -379,12 +379,15 @@ static int instanceLock(void) {
     NSTextField *motionDetail,*speedDetail;
     NSTabView *controlTabs;
     NSArray<NSButton *> *tabButtons;
+    BOOL displayAsleep;
 }
 - (instancetype)initAutomatic:(BOOL)enabled menu:(BOOL)menu;
 - (void)tick;
 - (NSDictionary *)currentPowerSnapshot;
 - (BOOL)hasPenHid:(uint64_t)address;
 - (void)cleanup;
+- (void)handleDisplaySleep:(NSNotification *)note;
+- (void)handleDisplayWake:(NSNotification *)note;
 - (BOOL)isTargetPeer:(id)peer;
 - (void)showSettings:(id)sender;
 - (void)makeSettingsWindow;
@@ -463,6 +466,11 @@ static void powerInterestChanged(void *context,io_service_t service,natural_t me
             item.menu = m;
             [[NSDistributedNotificationCenter defaultCenter] addObserver:self selector:@selector(showSettings:)
                 name:@"org.unixnu.xiaomi-pen-status.show" object:nil];
+            NSNotificationCenter *ws = [[NSWorkspace sharedWorkspace] notificationCenter];
+            [ws addObserver:self selector:@selector(handleDisplaySleep:) name:NSWorkspaceScreensDidSleepNotification object:nil];
+            [ws addObserver:self selector:@selector(handleDisplaySleep:) name:NSWorkspaceWillSleepNotification object:nil];
+            [ws addObserver:self selector:@selector(handleDisplayWake:) name:NSWorkspaceScreensDidWakeNotification object:nil];
+            [ws addObserver:self selector:@selector(handleDisplayWake:) name:NSWorkspaceDidWakeNotification object:nil];
         }
     }
     return self;
@@ -777,7 +785,10 @@ static void powerInterestChanged(void *context,io_service_t service,natural_t me
     sheng_pen_live_activity_dismiss();
 #endif
     [dockCapsule dismiss];
+    [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:self];
     [[NSDistributedNotificationCenter defaultCenter] removeObserver:self];[self stopSession]; [pairing setDelegate:nil]; central.delegate = nil; }
+- (void)handleDisplaySleep:(NSNotification *)note { (void)note; displayAsleep = YES; }
+- (void)handleDisplayWake:(NSNotification *)note { (void)note; displayAsleep = NO; nextPollMs = 0; [self tick]; }
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
     (void)sender; [self cleanup]; return NSTerminateNow;
 }
@@ -953,6 +964,7 @@ static void powerInterestChanged(void *context,io_service_t service,natural_t me
 }
 - (void)tick {
     if (stopping) { [self cleanup]; if (NSApp) [NSApp terminate:nil]; return; }
+    if (displayAsleep) return;
     const BOOL panelVisible=controlWindow.isVisible && !controlWindow.miniaturized;
     if(item && !panelVisible && nextPollMs>nowMs())return;
     [self ensurePowerNotifications];
@@ -1225,7 +1237,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
     [status tick];
     if(openWindow)[status showSettings:nil];
     NSTimer *timer = [NSTimer timerWithTimeInterval:1 repeats:YES block:^(NSTimer *t) { (void)t; [status tick]; }];
-    timer.tolerance=0.25;
+    timer.tolerance=0.4;
     [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
     if (menu) [NSApp run];
     else while (!stopping) [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.25]];

@@ -218,11 +218,16 @@ int main(void) {
     pollKernelTelemetry();
     publishStatus(true);
     while (!stopping) {
-        CFRunLoopRunInMode(kCFRunLoopDefaultMode, attachedDevices ? 0.25 : 1.0, false);
+        const uint64_t preNow = nowMs();
+        const bool activeBefore = (buttons != 0) ||
+            (lastReportMs && preNow >= lastReportMs && preNow - lastReportMs < 3000);
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, activeBefore ? 0.25 : 1.0, false);
         pollKernelTelemetry();
         const uint64_t now = nowMs();
         updateKeymaps(now);
-        const uint64_t period = (lastReportMs && now >= lastReportMs && now - lastReportMs < 2000) ? 250 : 1000;
+        const bool active = (buttons != 0) ||
+            (lastReportMs && now >= lastReportMs && now - lastReportMs < 3000);
+        const uint64_t period = active ? 250 : 3000;
         if (now - lastPublishMs >= period) publishStatus(true);
     }
     submit(2, 0);

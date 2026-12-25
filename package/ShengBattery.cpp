@@ -680,7 +680,7 @@ class ShengBattery : public IOPMPowerSource {
     }
     static void penTick(OSObject *owner, IOTimerEventSource *sender) {
         ShengBattery *self = OSDynamicCast(ShengBattery, owner);
-        if (!self || !self->penEnabled) return;
+        if (!self || !self->penEnabled || self->systemSleeping) return;
         const uint64_t now = chargeNowMs();
         if (self->wasUp) {
             // Abort a stalled pen-only cycle without touching battery/auth requests.
@@ -690,7 +690,10 @@ class ShengBattery : public IOPMPowerSource {
             }
             pen_power_begin(&self->penPower, now); self->pump();
         }
-        sender->setTimeoutMS(1000);
+        const bool panelOff = &native_legacy_panel_off &&
+                              __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0;
+        const uint32_t nextMs = panelOff ? 5000u : (self->penDocked ? 1000u : 2500u);
+        sender->setTimeoutMS(nextMs);
     }
     void number(const char *key, int64_t value) {
         const OSSymbol *symbol = OSSymbol::withCString(key);
@@ -962,6 +965,7 @@ class ShengBattery : public IOPMPowerSource {
             if (__atomic_exchange_n(&self->channelLost, 0u, __ATOMIC_ACQ_REL)) {
                 self->request->cancelTimeout();
                 self->authTimer->cancelTimeout();
+                if (self->penTimer) self->penTimer->cancelTimeout();
                 if (self->ucsiTimer) self->ucsiTimer->cancelTimeout();
                 if (self->panTimer) self->panTimer->cancelTimeout();
                 if (self->dpSwapTimer) self->dpSwapTimer->cancelTimeout();
@@ -1010,10 +1014,11 @@ class ShengBattery : public IOPMPowerSource {
                 sheng_battmgr_refresh(&self->bm, 1);
                 self->pump();
                 self->refresh->setTimeoutMS(kRefreshMs);
-                if (self->penEnabled) self->penTimer->setTimeoutMS(1000);
+                if (self->penEnabled && self->penTimer && !self->systemSleeping) self->penTimer->setTimeoutMS(1000);
             }
             if (!up && before) {
                 self->request->cancelTimeout(); self->authTimer->cancelTimeout();
+                if (self->penTimer) self->penTimer->cancelTimeout();
                 if (self->ucsiTimer) self->ucsiTimer->cancelTimeout();
                 if (self->panTimer) self->panTimer->cancelTimeout();
                 if (self->dpSwapTimer) self->dpSwapTimer->cancelTimeout();
@@ -1042,6 +1047,7 @@ class ShengBattery : public IOPMPowerSource {
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         if (__atomic_exchange_n(&self->sleepPending, 0u, __ATOMIC_ACQ_REL)) {
             self->systemSleeping = true;
+            if (self->penTimer) self->penTimer->cancelTimeout();
             self->updateChargeThermalTimer(false);
         }
         if (__atomic_exchange_n(&self->wakePending, 0u, __ATOMIC_ACQ_REL)) {
@@ -1060,6 +1066,7 @@ class ShengBattery : public IOPMPowerSource {
                 self->updateChargeThermalTimer(self->lastExternal == 1);
                 self->pump();
                 self->refresh->setTimeoutMS(self->refreshIntervalMs());
+                if (self->penEnabled && self->penTimer) self->penTimer->setTimeoutMS(1000);
             }
         }
 #endif

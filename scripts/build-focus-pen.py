@@ -193,6 +193,31 @@ def main():
     if ble_header.is_file():
         shutil.copy2(ble_header, motion_source / ble_header.name)
 
+    # Build iOS/Android-style floating popup Touch Keyboard (no private APIs; uses Accessibility for auto-popup).
+    kb_source = ROOT / 'scripts/keyboard/TouchKeyboard.swift'
+    kb_app = out / 'Applications/Touch Keyboard.app'
+    kb_bin = kb_app / 'Contents/MacOS'
+    kb_bin.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='sheng-touch-kb-') as kb_tmp:
+        kb_main = Path(kb_tmp) / 'main.swift'
+        shutil.copy2(kb_source, kb_main)
+        run('xcrun', '--sdk', 'macosx', 'swiftc', '-O', '-target', 'arm64-apple-macos13.0',
+            '-framework', 'AppKit', '-framework', 'ApplicationServices', '-framework', 'IOKit',
+            '-framework', 'QuartzCore', kb_main, '-o', kb_bin / 'TouchKeyboard')
+    kb_info = dict(
+        CFBundleIdentifier='org.unixnu.touch-keyboard',
+        CFBundleName='Touch Keyboard',
+        CFBundleDisplayName='Touch Keyboard',
+        CFBundleExecutable='TouchKeyboard',
+        CFBundlePackageType='APPL',
+        CFBundleVersion='1',
+        CFBundleShortVersionString='1.0',
+        LSMinimumSystemVersion='13.0',
+        LSUIElement=True,
+        NSHighResolutionCapable=True,
+    )
+    (kb_app / 'Contents/Info.plist').write_bytes(plistlib.dumps(kb_info))
+
     # Native clients require system Bluetooth permissions, qualified on the target separately.
     # No platform-application, task-port, keychain, HCI or sandbox-bypass entitlement.
     pagesize = os.environ.get('UNIXNU_PAGE_SIZE', '16384')
@@ -205,7 +230,9 @@ def main():
             '--identifier', 'org.unixnu.xiaomi-pen-status.live-activity', appex)
     run('codesign', '--force', '--sign', '-', '--pagesize', pagesize,
         '--entitlements', ROOT / 'scripts/pen/status.entitlements', app)
-    verify_targets = [pressure, app] + ([appex] if appex is not None else [])
+    run('codesign', '--force', '--sign', '-', '--pagesize', pagesize,
+        '--identifier', 'org.unixnu.touch-keyboard', kb_app)
+    verify_targets = [pressure, app, kb_app] + ([appex] if appex is not None else [])
     for target in verify_targets:
         run('codesign', '--verify', '--strict', target)
 
@@ -214,14 +241,18 @@ def main():
     agent = dict(Label='org.unixnu.xiaomi-pen-status', RunAtLoad=True, ThrottleInterval=30,
                  LimitLoadToSessionType='Aqua',
                  ProgramArguments=['/Applications/Xiaomi Pen.app/Contents/MacOS/xiaomi-pen-status', '--menu'])
+    kb_agent = dict(Label='org.unixnu.touch-keyboard', RunAtLoad=True, ThrottleInterval=30,
+                    LimitLoadToSessionType='Aqua',
+                    ProgramArguments=['/Applications/Touch Keyboard.app/Contents/MacOS/TouchKeyboard'])
     (daemons / 'org.unixnu.focus-pen.plist').write_bytes(plistlib.dumps(daemon))
     (agents / 'org.unixnu.xiaomi-pen-status.plist').write_bytes(plistlib.dumps(agent))
+    (agents / 'org.unixnu.touch-keyboard.plist').write_bytes(plistlib.dumps(kb_agent))
 
     extra_headers = [motion_header, settings_header] + ([ble_header] if ble_header.is_file() else [])
-    sources = [ROOT / 'scripts/focus-pen.c', Path(__file__)] + extra_headers + sorted((ROOT / 'scripts/pen').rglob('*'))
+    sources = [ROOT / 'scripts/focus-pen.c', kb_source, Path(__file__)] + extra_headers + sorted((ROOT / 'scripts/pen').rglob('*'))
     sources = {str(path.relative_to(ROOT)): sha(path) for path in sources if path.is_file() and '__pycache__' not in path.parts}
     files = {str(path.relative_to(out)): sha(path) for path in sorted(out.rglob('*')) if path.is_file()}
-    runtime_ids = ['org.unixnu.focus-pen', 'org.unixnu.xiaomi-pen-status']
+    runtime_ids = ['org.unixnu.focus-pen', 'org.unixnu.xiaomi-pen-status', 'org.unixnu.touch-keyboard']
     if live_activity_enabled:
         runtime_ids.append('org.unixnu.xiaomi-pen-status.live-activity')
     manifest = dict(
@@ -239,7 +270,7 @@ def main():
         sdk=subprocess.check_output(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], text=True).strip(),
     )
     (out / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
-    print(json.dumps(dict(out=str(out), target=args.target, compiled=3 if live_activity_enabled else 2,
+    print(json.dumps(dict(out=str(out), target=args.target, compiled=4 if live_activity_enabled else 3,
                           live_activity_enabled=live_activity_enabled,
                           live_activity_sdk_version=la_sdk['sdk_version'] if live_activity_enabled else None,
                           installed=False)))

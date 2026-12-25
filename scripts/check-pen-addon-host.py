@@ -77,12 +77,13 @@ def main():
     extracted = out / 'extracted'
     hashes = runtime.addon_hashes(addon, extracted)
     extension = prefix + 'PlugIns/XiaomiPenLiveActivity.appex/Contents/MacOS/XiaomiPenLiveActivity'
-    assert len(hashes) == 2 + int(extension in files)
+    assert len(hashes) == 3 + int(extension in files)
     if extension in files:
         assert files[extension][0] == 0o755
         subprocess.run(['codesign', '--verify', '--strict',
                         str(extracted / 'Applications/Xiaomi Pen.app/Contents/PlugIns/XiaomiPenLiveActivity.appex')], check=True)
     subprocess.run(['codesign', '--verify', '--strict', str(extracted / 'Applications/Xiaomi Pen.app')], check=True)
+    subprocess.run(['codesign', '--verify', '--strict', str(extracted / 'Applications/Touch Keyboard.app')], check=True)
     again = out / 'again.bin'
     args_merge = [sys.executable, str(core / 'scripts/addon-add-dir.py'), str(addon), str(again)]
     for name in ('bin', 'Applications', 'Library/LaunchDaemons', 'Library/LaunchAgents'):

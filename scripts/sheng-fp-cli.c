@@ -752,7 +752,15 @@ static int cmd_identify(int fd, unsigned timeout_ms, const char *db_path)
     }
     printf("Touch the side fingerprint sensor to verify (timeout %u ms)...\n", timeout_ms);
     fflush(stdout);
-    int cap = wait_finger_down_and_capture(fd, timeout_ms, 0);
+    uint64_t deadline = monotonic_ms() + timeout_ms;
+    int cap = 1;
+    for (;;) {
+        uint64_t now = monotonic_ms();
+        if (now >= deadline) break;
+        cap = wait_finger_down_and_capture(fd, (unsigned)(deadline - now), 0);
+        if (cap != 2) break;
+        usleep(120000);
+    }
     if (cap != 0) {
         printf("No finger captured (rc=%d).\n", cap);
         return 1;

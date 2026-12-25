@@ -201,7 +201,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix='sheng-touch-kb-') as kb_tmp:
         kb_main = Path(kb_tmp) / 'main.swift'
         shutil.copy2(kb_source, kb_main)
-        run('xcrun', '--sdk', 'macosx', 'swiftc', '-O', '-target', 'arm64-apple-macos13.0',
+        run('xcrun', '--sdk', 'macosx', 'swiftc', '-swift-version', '5', '-O', '-target', 'arm64-apple-macos13.0',
             '-framework', 'AppKit', '-framework', 'ApplicationServices', '-framework', 'IOKit',
             '-framework', 'QuartzCore', kb_main, '-o', kb_bin / 'TouchKeyboard')
     kb_info = dict(

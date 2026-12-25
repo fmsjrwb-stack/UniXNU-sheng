@@ -11,7 +11,7 @@ import QuartzCore
 
 // MARK: - Key Model
 
-private enum KeyAction {
+private enum KeyAction: Sendable {
     case char(lower: String, upper: String, keyCode: CGKeyCode? = nil)
     case special(title: String, keyCode: CGKeyCode, repeatable: Bool = false, accent: Bool = false)
     case shift
@@ -20,7 +20,7 @@ private enum KeyAction {
     case dismiss
 }
 
-private struct KeySpec {
+private struct KeySpec: Sendable {
     let action: KeyAction
     let weight: CGFloat
     let isFunction: Bool
@@ -459,9 +459,8 @@ private enum KeyboardLayouts {
 // MARK: - Key Synthesis
 
 private enum KeySynthesizer {
-    private static let source = CGEventSource(stateID: .hidSystemState)
-
     static func sendKeyCode(_ code: CGKeyCode, flags: CGEventFlags = []) {
+        let source = CGEventSource(stateID: .hidSystemState)
         guard let down = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: true),
               let up = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: false) else {
             return
@@ -480,6 +479,7 @@ private enum KeySynthesizer {
         let utf16 = Array(text.utf16)
         guard !utf16.isEmpty else { return }
         let vk = keyCode ?? 0
+        let source = CGEventSource(stateID: .hidSystemState)
         guard let down = CGEvent(keyboardEventSource: source, virtualKey: vk, keyDown: true),
               let up = CGEvent(keyboardEventSource: source, virtualKey: vk, keyDown: false) else {
             return
@@ -503,8 +503,7 @@ private enum SystemInspector {
 
     static func isAccessibilityTrusted(prompt: Bool) -> Bool {
         if prompt {
-            let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
-            let options = [key: true] as CFDictionary
+            let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
             return AXIsProcessTrustedWithOptions(options)
         }
         return AXIsProcessTrusted()
@@ -535,16 +534,16 @@ private enum SystemInspector {
     static func isEditableTextFocused() -> Bool {
         guard AXIsProcessTrusted() else { return false }
         let systemWide = AXUIElementCreateSystemWide()
-        guard let rawFocused = copyAttribute(systemWide, kAXFocusedUIElementAttribute),
+        guard let rawFocused = copyAttribute(systemWide, "AXFocusedUIElement"),
               CFGetTypeID(rawFocused) == AXUIElementGetTypeID() else { return false }
-        let element = unsafeBitCast(rawFocused, to: AXUIElement.self)
+        let element = rawFocused as! AXUIElement
 
-        if let enabled = copyAttribute(element, kAXEnabledAttribute) as? NSNumber, !enabled.boolValue {
+        if let enabled = copyAttribute(element, "AXEnabled") as? NSNumber, !enabled.boolValue {
             return false
         }
 
-        let role = copyAttribute(element, kAXRoleAttribute) as? String ?? ""
-        let subrole = copyAttribute(element, kAXSubroleAttribute) as? String ?? ""
+        let role = copyAttribute(element, "AXRole") as? String ?? ""
+        let subrole = copyAttribute(element, "AXSubrole") as? String ?? ""
 
         if let editable = copyAttribute(element, "AXEditable") as? NSNumber {
             if editable.boolValue { return true }
@@ -557,10 +556,10 @@ private enum SystemInspector {
 
         // Catch Safari / Chrome / Electron / rich-text inputs where role is AXWebArea or AXGroup
         if role == "AXWebArea" || role == "AXGroup" || role == "AXGenericElement" || role == "AXStaticText" {
-            if isAttributeSettable(element, kAXValueAttribute) {
+            if isAttributeSettable(element, "AXValue") {
                 return true
             }
-            if isAttributeSettable(element, kAXSelectedTextRangeAttribute),
+            if isAttributeSettable(element, "AXSelectedTextRange"),
                copyAttribute(element, "AXInsertionPointLineNumber") != nil {
                 return true
             }
@@ -571,7 +570,7 @@ private enum SystemInspector {
 
 // MARK: - Main Application Controller
 
-private final class TouchKeyboardController: NSObject, NSApplicationDelegate {
+final class TouchKeyboardController: NSObject, NSApplicationDelegate {
     private enum PrefKeys {
         static let autoPopup = "AutoPopupEnabled"
         static let hideWithCover = "HideWhenCoverAttached"
@@ -1006,8 +1005,10 @@ private final class TouchKeyboardController: NSObject, NSApplicationDelegate {
             panel.animator().setFrame(end, display: true)
             panel.animator().alphaValue = 0
         }, completionHandler: { [weak self] in
-            guard let self = self, !self.panelShown else { return }
-            self.panel.orderOut(nil)
+            DispatchQueue.main.async {
+                guard let self = self, !self.panelShown else { return }
+                self.panel.orderOut(nil)
+            }
         })
     }
 
@@ -1062,14 +1063,18 @@ private final class TouchKeyboardController: NSObject, NSApplicationDelegate {
     }
 
     @objc private func quitApp() {
-        NSApp.terminate(nil)
+        NSApplication.shared.terminate(nil)
     }
 }
 
 // MARK: - Entry Point
 
-let app = NSApplication.shared
-let controller = TouchKeyboardController()
-app.delegate = controller
-app.setActivationPolicy(.accessory)
-app.run()
+MainActor.assumeIsolated {
+    let app = NSApplication.shared
+    let controller = TouchKeyboardController()
+    app.delegate = controller
+    _ = app.setActivationPolicy(.accessory)
+    withExtendedLifetime(controller) {
+        app.run()
+    }
+}

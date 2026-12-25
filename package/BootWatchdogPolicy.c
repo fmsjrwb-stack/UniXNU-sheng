@@ -77,9 +77,12 @@ static const char lite_jobs[] __attribute__((section("__DATA_CONST,__const"))) =
 // awdl=1 exposes the real daemon. Weather and WeatherWidget load VFX.framework, which reads kern.hv_vmm_present once
 // during initialization and disables Metal Tier-2 argument-buffer encoding (newArgumentEncoderWithBufferBinding:)
 // whenever it reads 1 (verified on both Apple silicon stock macOS and Adreno 740), leaving Weather's animated 3D sky
-// background as a flat gradient with zero clouds or particles. The kernel compares each name with proc_best_name and
-// keeps 255 bytes of the list; a name with a space (the "AirPlay Receiver" app) cannot be listed, as the boot arguments
-// are split at spaces.
+// background as a flat gradient with zero clouds or particles. AppleIDSettings and FollowUpSettingsExtension (System
+// Settings Apple Account & "Update Apple Account Settings" panes), along with cdpd, cloudd and accountsd, read
+// kern.hv_vmm_present directly and display "macOS running on virtual machine can't be used to edit certain account
+// information" or block iCloud/account setup when it reads 1.
+// The kernel compares each name with proc_best_name and keeps 255 bytes of the list; a name with a space (the "AirPlay Receiver"
+// app) cannot be listed, as the boot arguments are split at spaces.
 // ReportMemoryException is off: small daemons cross their advisory memory limits here, and it wrote a diagnostic for each
 // crossing at up to 62% of a CPU (macOS cd43/cd44).
 char PE_builtin_boot_args[]="owner-staged-apps=1 owner-dataprotect=1 uefi-watchdog=1 "
@@ -90,7 +93,7 @@ char PE_builtin_boot_args[]="owner-staged-apps=1 owner-dataprotect=1 uefi-watchd
 #endif
     "sched_preemption_disable_debug_mode=0 interrupt-masked-debug-mode=0 validation_disables=0x11040"
 #if XNU_TARGET_OS_OSX
-    " timebase-user=1 cs-lazy=1 keyboard-lone=1 armcpu-edge=1 boot-payload-release=1 thermal=1 thermal-ms=100 thermal-level=1 cpufreq-boost=1 board-clock=7 gpu-pool=0 acm_fastsim=1 exec-env=iconservicesagent:CI_ENABLE_MPS=0 vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd,corebrightnessd,apsd,identityservicesd,imagent,AirPlayXPCHelper,AirPlayUIAgent,sharingd,rapportd,ControlCenter,wifip2pd,Weather,WeatherWidget"
+    " timebase-user=1 cs-lazy=1 keyboard-lone=1 armcpu-edge=1 boot-payload-release=1 thermal=1 thermal-ms=100 thermal-level=1 cpufreq-boost=1 board-clock=7 gpu-pool=0 acm_fastsim=1 exec-env=iconservicesagent:CI_ENABLE_MPS=0 vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd,corebrightnessd,apsd,identityservicesd,imagent,AirPlayXPCHelper,AirPlayUIAgent,sharingd,rapportd,ControlCenter,wifip2pd,Weather,WeatherWidget,AppleIDSettings,FollowUpSettingsExtension,cdpd,cloudd,accountsd"
     " gpu-owned-coherent=1 gpu-bundle-system=1 disable-watchdogd=1 offline-legacy-cpu-present=1 platform-sleep=1 gop-timed-present=1 kernel_stack_pages=2"
 #endif
     ;

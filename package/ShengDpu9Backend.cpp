@@ -956,35 +956,6 @@ bool native_adreno_note_ubwc_companion(uint64_t anchor_pa, void *companion_desc,
     return ok;
 }
 
-bool native_dpu_query_ubwc_surface(uint64_t anchor_pa, uint32_t *out_total_bytes,
-                                   uint32_t *out_pixel_offset, uint32_t *out_pixel_pitch,
-                                   uint32_t *out_flag_pitch) {
-    if (!anchor_pa) return false;
-#ifndef SHENG_DPU9_HOST_TEST
-    if (!gUbwcLock) return false;
-#endif
-    bool found = false;
-    uint32_t total = 0u, off = 0u, pitch = 0u, flag = 0u;
-    ubwcLock();
-    for (const auto &e : gUbwcEntries) {
-        if (e.physical == anchor_pa) {
-            total = e.totalBytes;
-            off = e.pixelOffset;
-            pitch = e.pixelPitch;
-            flag = e.flagPitch;
-            found = true;
-            break;
-        }
-    }
-    ubwcUnlock();
-    if (!found) return false;
-    if (out_total_bytes) *out_total_bytes = total;
-    if (out_pixel_offset) *out_pixel_offset = off;
-    if (out_pixel_pitch) *out_pixel_pitch = pitch;
-    if (out_flag_pitch) *out_flag_pitch = flag;
-    return true;
-}
-
 void native_adreno_clear_ubwc_surface(uint64_t first_pa) {
     if (!first_pa) return;
 #ifndef SHENG_DPU9_HOST_TEST
@@ -1078,6 +1049,35 @@ bool native_dpu_retain_ubwc_companion(uint64_t anchor_pa, void **out_comp,
     if (out_pixel_pitch) *out_pixel_pitch = pitch;
     if (out_flag_pitch) *out_flag_pitch = flag;
     syncUbwcDiag();
+    return true;
+}
+
+bool native_dpu_query_ubwc_surface(uint64_t anchor_pa, uint32_t *out_total_bytes,
+                                   uint32_t *out_pixel_offset, uint32_t *out_pixel_pitch,
+                                   uint32_t *out_flag_pitch) {
+    if (!anchor_pa) return false;
+#ifndef SHENG_DPU9_HOST_TEST
+    if (!gUbwcLock) return false;
+#endif
+    bool found = false;
+    uint32_t total = 0u, off = 0u, pitch = 0u, flag = 0u;
+    ubwcLock();
+    for (const auto &e : gUbwcEntries) {
+        if (e.physical == anchor_pa) {
+            total = e.totalBytes;
+            off = e.pixelOffset;
+            pitch = e.pixelPitch;
+            flag = e.flagPitch;
+            found = true;
+            break;
+        }
+    }
+    ubwcUnlock();
+    if (!found) return false;
+    if (out_total_bytes) *out_total_bytes = total;
+    if (out_pixel_offset) *out_pixel_offset = off;
+    if (out_pixel_pitch) *out_pixel_pitch = pitch;
+    if (out_flag_pitch) *out_flag_pitch = flag;
     return true;
 }
 

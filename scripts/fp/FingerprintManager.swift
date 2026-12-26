@@ -16,6 +16,24 @@ func save(_ url:URL,_ data:Data,_ mode:Int = 0o600) throws {
 }
 func json(_ value:Any) throws -> Data { try JSONSerialization.data(withJSONObject:value,options:[.sortedKeys]) }
 if CommandLine.arguments == [CommandLine.arguments[0], "--daemon"] {
+    // bootstrap.sh can run before authd is ready on early boot; re-verify stock Lock Screen policy once authd is up.
+    DispatchQueue.global(qos: .utility).async {
+        let policyBin = "/Library/PrivilegedHelperTools/org.unixnu.sheng-fingerprint/sheng-fp-login-policy"
+        let marker = "/var/db/sheng-fp/screensaver_enabled"
+        for delay in [4.0, 12.0] {
+            Thread.sleep(forTimeInterval: delay)
+            if fm.fileExists(atPath: marker) { break }
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: policyBin)
+            p.arguments = ["--disable"]
+            p.standardOutput = FileHandle.nullDevice
+            p.standardError = FileHandle.nullDevice
+            if (try? p.run()) != nil {
+                p.waitUntilExit()
+                if p.terminationStatus == 0 { break }
+            }
+        }
+    }
     do { try fpServe() } catch { fail(error.localizedDescription) }
 }
 var args = Array(CommandLine.arguments.dropFirst())

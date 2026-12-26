@@ -1147,6 +1147,13 @@ private enum DisplayRotator {
 // MARK: - Hardware Accelerometer / QSH Auto-Rotate Sensor
 
 private enum HardwareOrientationSensor {
+    struct VkbdOrient {
+        let degrees: Int
+        let seq: Int
+        let stage: Int
+        let samples: Int
+    }
+
     struct Sample {
         let stage: Int
         let enabled: Bool
@@ -1161,6 +1168,38 @@ private enum HardwareOrientationSensor {
     static func setStreamEnabled(_ enabled: Bool) -> Bool {
         var val: Int32 = enabled ? 1 : 0
         return sysctlbyname("kern.unixnu_orient_enable", nil, nil, &val, MemoryLayout<Int32>.size) == 0
+    }
+
+    private static func readIntProp(_ service: io_service_t, _ key: String) -> Int? {
+        guard let cf = IORegistryEntryCreateCFProperty(service, key as CFString, kCFAllocatorDefault, 0) else {
+            return nil
+        }
+        return (cf.takeRetainedValue() as? NSNumber)?.intValue
+    }
+
+    /// Primary hardware-verified orientation stream published by ShengAls.c -> ShengVkbdDevice.
+    static func readVkbdOrient() -> VkbdOrient? {
+        guard let match = IOServiceMatching("ShengVkbdDevice") else { return nil }
+        var it: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, match, &it) == KERN_SUCCESS else { return nil }
+        defer { IOObjectRelease(it) }
+        while true {
+            let entry = IOIteratorNext(it)
+            if entry == 0 { break }
+            defer { IOObjectRelease(entry) }
+            if let degRaw = readIntProp(entry, "ShengOrient") {
+                let deg = ((degRaw % 360) + 360) % 360
+                let seq = readIntProp(entry, "ShengOrientSeq") ?? deg
+                let stage = readIntProp(entry, "ShengOrientStage") ?? 41
+                let samples = readIntProp(entry, "ShengOrientSamples") ?? 1
+                return VkbdOrient(degrees: deg, seq: seq, stage: stage, samples: samples)
+            }
+            if let stage = readIntProp(entry, "ShengOrientStage") {
+                let samples = readIntProp(entry, "ShengOrientSamples") ?? 0
+                return VkbdOrient(degrees: -1, seq: -1, stage: stage, samples: samples)
+            }
+        }
+        return nil
     }
 
     static func readSample() -> Sample? {
@@ -1191,10 +1230,8 @@ private enum HardwareOrientationSensor {
         )
     }
 
-    /// Infer target macOS display rotation (0, 90, 180, 270) from QSH device_orient or 3-axis gravity (milli-m/s^2).
-    /// Returns nil when flat on a table or inside the diagonal hysteresis zone.
+    /// Infer target macOS display rotation (0, 90, 180, 270) from QSH quadrant or 3-axis gravity (milli-m/s^2).
     static func targetRotation(from sample: Sample) -> Int? {
-        // Prefer Qualcomm's hardware-fused on-change device_orient state when valid (0..3).
         switch sample.deviceOrient {
         case 0: return 0
         case 1: return 90
@@ -1209,21 +1246,99 @@ private enum HardwareOrientationSensor {
         let absX = abs(ax)
         let absY = abs(ay)
         let absZ = abs(az)
-        // Ignore when tablet is lying nearly flat face-up or face-down (1g ~ 9806 milli-m/s^2).
-        if absZ > 7200 { return nil }
+        if absZ > 8042 { return nil }
         let primaryThreshold = 5800
         let dominanceMargin = 1800
         if absY >= primaryThreshold && absY > absX + dominanceMargin {
-            return ay > 0 ? 0 : 180
+            return ay >= 0 ? 90 : 270
         }
         if absX >= primaryThreshold && absX > absY + dominanceMargin {
-            return ax > 0 ? 90 : 270
+            return ax >= 0 ? 0 : 180
         }
         return nil
     }
 }
 
-// MARK: - Accessibility & Physical Keyboard Inspection
+// MARK: - Zero-TCC Floating Edge Keyboard Pill
+
+private final class EdgePillView: NSView {
+    var onTap: (() -> Void)?
+    var onDragDelta: ((NSPoint) -> Void)?
+    private var startScreen: NSPoint?
+    private var dragged = false
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let rect = bounds.insetBy(dx: 1, dy: 1)
+        let path = NSBezierPath(roundedRect: rect, xRadius: rect.height * 0.5, yRadius: rect.height * 0.5)
+        (dark ? NSColor(white: 0.18, alpha: 0.86) : NSColor(white: 0.96, alpha: 0.90)).setFill()
+        path.fill()
+        NSColor.labelColor.withAlphaComponent(dark ? 0.28 : 0.18).setStroke()
+        path.lineWidth = 1.0
+        path.stroke()
+
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 16, weight: .medium),
+            .foregroundColor: dark ? NSColor.white : NSColor.labelColor,
+        ]
+        let label = "⌨" as NSString
+        let sz = label.size(withAttributes: attrs)
+        label.draw(at: NSPoint(x: (bounds.width - sz.width) * 0.5, y: (bounds.height - sz.height) * 0.5 + 0.5), withAttributes: attrs)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        startScreen = NSEvent.mouseLocation
+        dragged = false
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let prev = startScreen else { return }
+        let cur = NSEvent.mouseLocation
+        let dx = cur.x - prev.x
+        let dy = cur.y - prev.y
+        if abs(dx) > 3 || abs(dy) > 3 { dragged = true }
+        startScreen = cur
+        onDragDelta?(NSPoint(x: dx, y: dy))
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let wasDrag = dragged
+        startScreen = nil
+        dragged = false
+        if !wasDrag {
+            onTap?()
+        }
+    }
+}
+
+private final class KeyboardEdgeCapsulePanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+
+    init(frame: NSRect) {
+        super.init(
+            contentRect: frame,
+            styleMask: [.nonactivatingPanel, .borderless],
+            backing: .buffered,
+            defer: false
+        )
+        isFloatingPanel = true
+        becomesKeyOnlyIfNeeded = true
+        hidesOnDeactivate = false
+        level = .statusBar
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = true
+        isMovable = false
+        ignoresMouseEvents = false
+    }
+}
+
+// MARK: - Accessibility, Zero-TCC Cursor & Physical Keyboard Inspection
 
 private enum SystemInspector {
     private static let editableRoles: Set<String> = [
@@ -1233,12 +1348,27 @@ private enum SystemInspector {
         "AXComboBox",
     ]
 
+    private static let iBeamTiff: Data? = NSCursor.iBeam.image.tiffRepresentation
+    private static let verticalIBeamTiff: Data? = NSCursor.iBeamCursorForVerticalLayout.image.tiffRepresentation
+
     static func isAccessibilityTrusted(prompt: Bool) -> Bool {
         if prompt {
             let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
             return AXIsProcessTrustedWithOptions(options)
         }
         return AXIsProcessTrusted()
+    }
+
+    /// Zero-TCC editable-text heuristic: returns true whenever macOS shows an I-beam text cursor.
+    static func isIBeamCursorActive() -> Bool {
+        guard let cur = NSCursor.currentSystem else { return false }
+        if cur === NSCursor.iBeam || cur === NSCursor.iBeamCursorForVerticalLayout {
+            return true
+        }
+        guard let tiff = cur.image.tiffRepresentation else { return false }
+        if let ref = iBeamTiff, tiff == ref { return true }
+        if let vref = verticalIBeamTiff, tiff == vref { return true }
+        return false
     }
 
     private static func ioProperty(_ service: io_registry_entry_t, _ key: String) -> Any? {
@@ -1652,6 +1782,7 @@ final class TouchKeyboardController: NSObject, NSApplicationDelegate {
         static let hideWithPhysicalKeyboard = "HideWhenPhysicalKeyboardAttached"
         static let autoRotate = "AutoRotateEnabled"
         static let rotationLocked = "RotationLocked"
+        static let showFloatingPill = "ShowFloatingKeyboardPill"
     }
 
     private var statusItem: NSStatusItem!
@@ -1660,6 +1791,7 @@ final class TouchKeyboardController: NSObject, NSApplicationDelegate {
     private var statusInfoItem: NSMenuItem!
     private var togglePanelItem: NSMenuItem!
     private var autoPopupItem: NSMenuItem!
+    private var floatingPillItem: NSMenuItem!
     private var hideWithPhysicalItem: NSMenuItem!
     private var autoRotateItem: NSMenuItem!
     private var rotationLockItem: NSMenuItem!
@@ -1671,6 +1803,8 @@ final class TouchKeyboardController: NSObject, NSApplicationDelegate {
     private var rotMenuAngles: [Int: NSMenuItem] = [:]
 
     private var panel: TouchKeyboardPanel!
+    private var edgeCapsule: KeyboardEdgeCapsulePanel!
+    private var edgePillOrigin: NSPoint?
     private var glassView: NSVisualEffectView!
     private var dragBar: DragBarView!
     private var toolsBar: WritingToolsBarView!
@@ -1685,6 +1819,8 @@ final class TouchKeyboardController: NSObject, NSApplicationDelegate {
     private var panelShown: Bool = false
     private var manualShowOverride: Bool = false
     private var manualDismissed: Bool = false
+    private var openedByIBeam: Bool = false
+    private var mouseDownWasIBeam: Bool = false
     private var customOrigin: NSPoint?
     private var nonEditableSince: TimeInterval?
 
@@ -1697,6 +1833,9 @@ final class TouchKeyboardController: NSObject, NSApplicationDelegate {
     private var savedRotationBeforeLock: Int = 0
     private var pendingAutoDeg: Int?
     private var pendingAutoSince: TimeInterval = 0
+    private var lastOrientSeq: Int = -1
+    private var cachedPhysAttached: Bool = false
+    private var lastPhysCheckUptime: TimeInterval = -100
 
     private var autoPopupEnabled: Bool {
         get {
@@ -1705,6 +1844,16 @@ final class TouchKeyboardController: NSObject, NSApplicationDelegate {
         }
         set {
             UserDefaults.standard.set(newValue, forKey: PrefKeys.autoPopup)
+        }
+    }
+
+    private var showFloatingPill: Bool {
+        get {
+            if UserDefaults.standard.object(forKey: PrefKeys.showFloatingPill) == nil { return true }
+            return UserDefaults.standard.bool(forKey: PrefKeys.showFloatingPill)
+        }
+        set {
+            UserDefaults.standard.set(newValue, forKey: PrefKeys.showFloatingPill)
         }
     }
 
@@ -1738,16 +1887,72 @@ final class TouchKeyboardController: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func isPhysicalKeyboardAttachedCached(forceRefresh: Bool = false) -> Bool {
+        guard hideWhenPhysicalKeyboardAttached else { return false }
+        let now = ProcessInfo.processInfo.systemUptime
+        if forceRefresh || (now - lastPhysCheckUptime) >= 4.0 {
+            cachedPhysAttached = SystemInspector.isPhysicalKeyboardAttached()
+            lastPhysCheckUptime = now
+        }
+        return cachedPhysAttached
+    }
+
+    private func defaultEdgePillFrame() -> NSRect {
+        let screen = NSScreen.main ?? NSScreen.screens.first
+        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+        return NSRect(x: visible.maxX - 62, y: visible.minY + 18, width: 48, height: 36)
+    }
+
+    private func buildEdgeCapsule() {
+        let frame = defaultEdgePillFrame()
+        edgeCapsule = KeyboardEdgeCapsulePanel(frame: frame)
+        let pill = EdgePillView(frame: NSRect(origin: .zero, size: frame.size))
+        pill.autoresizingMask = [.width, .height]
+        pill.onTap = { [weak self] in
+            self?.togglePanelManual()
+        }
+        pill.onDragDelta = { [weak self] delta in
+            guard let self = self else { return }
+            var origin = self.edgeCapsule.frame.origin
+            origin.x += delta.x
+            origin.y += delta.y
+            self.edgeCapsule.setFrameOrigin(origin)
+            self.edgePillOrigin = origin
+        }
+        edgeCapsule.contentView = pill
+    }
+
+    private func updateEdgeCapsuleVisibility(physicalAttached: Bool? = nil) {
+        guard edgeCapsule != nil else { return }
+        let phys = physicalAttached ?? isPhysicalKeyboardAttachedCached()
+        let shouldShow = showFloatingPill && !panelShown && !displayAsleep && !screenLocked && !phys
+        if shouldShow {
+            if !edgeCapsule.isVisible {
+                if let custom = edgePillOrigin {
+                    edgeCapsule.setFrameOrigin(custom)
+                } else {
+                    edgeCapsule.setFrame(defaultEdgePillFrame(), display: false)
+                }
+                edgeCapsule.orderFrontRegardless()
+            }
+        } else if edgeCapsule.isVisible {
+            edgeCapsule.orderOut(nil)
+        }
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         buildStatusMenu()
         buildRotationStatusItem()
         buildPanel()
+        buildEdgeCapsule()
         installObservers()
 
-        // Prompt once on first launch if Accessibility isn't granted yet so auto-popup works out of the box.
-        let trusted = SystemInspector.isAccessibilityTrusted(prompt: true)
-        let physAttached = hideWhenPhysicalKeyboardAttached ? SystemInspector.isPhysicalKeyboardAttached() : false
+        // Never show a macOS Accessibility permission prompt on boot:
+        // kernel HID typing, I-beam text-box click auto-popup, and the floating pill all work zero-TCC.
+        let trusted = SystemInspector.isAccessibilityTrusted(prompt: false)
+        let physAttached = isPhysicalKeyboardAttachedCached(forceRefresh: true)
         updateStatusMenu(trusted: trusted, physicalAttached: physAttached)
+        updateEdgeCapsuleVisibility(physicalAttached: physAttached)
         startPollTimer()
         syncAutoRotateState()
     }
@@ -1760,10 +1965,10 @@ final class TouchKeyboardController: NSObject, NSApplicationDelegate {
 
     private func startPollTimer() {
         guard pollTimer == nil else { return }
-        let timer = Timer.scheduledTimer(withTimeInterval: 0.85, repeats: true) { [weak self] _ in
+        let timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
             self?.evaluateFocusState()
         }
-        timer.tolerance = 0.25
+        timer.tolerance = 0.5
         pollTimer = timer
     }
 
@@ -1774,10 +1979,10 @@ final class TouchKeyboardController: NSObject, NSApplicationDelegate {
 
     private func startOrientTimer() {
         guard orientTimer == nil else { return }
-        let timer = Timer.scheduledTimer(withTimeInterval: 0.45, repeats: true) { [weak self] _ in
+        let timer = Timer.scheduledTimer(withTimeInterval: 0.35, repeats: true) { [weak self] _ in
             self?.pollHardwareOrientation()
         }
-        timer.tolerance = 0.12
+        timer.tolerance = 0.10
         orientTimer = timer
     }
 
@@ -1800,6 +2005,32 @@ final class TouchKeyboardController: NSObject, NSApplicationDelegate {
 
     private func pollHardwareOrientation() {
         guard autoRotateEnabled, !rotationLocked, !displayAsleep, !screenLocked else { return }
+
+        // Primary path: hardware-verified ShengAls.c -> ShengVkbdDevice IORegistry orientation (already dwelled & filtered).
+        if let vkbd = HardwareOrientationSensor.readVkbdOrient() {
+            if let item = rotMenuSensorItem {
+                if vkbd.degrees >= 0 {
+                    item.title = "Sensor Live (\(vkbd.degrees)°, \(vkbd.samples) samples)"
+                } else if vkbd.stage >= 21 {
+                    item.title = "Sensor Armed (\(vkbd.samples) samples)"
+                } else {
+                    item.title = "Sensor Initializing (st=\(vkbd.stage))"
+                }
+            }
+            if vkbd.degrees >= 0 && vkbd.seq != lastOrientSeq {
+                lastOrientSeq = vkbd.seq
+                if [0, 90, 180, 270].contains(vkbd.degrees) && DisplayRotator.currentRotation() != vkbd.degrees {
+                    savedRotationBeforeLock = 0
+                    DisplayRotator.setRotation(vkbd.degrees)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+                        self?.screenChanged()
+                    }
+                }
+            }
+            return
+        }
+
+        // Fallback path: kern.unixnu_orient sysctl
         guard let sample = HardwareOrientationSensor.readSample() else { return }
         updateRotationSensorLabel(sample: sample)
         guard let target = HardwareOrientationSensor.targetRotation(from: sample) else {
@@ -1817,7 +2048,7 @@ final class TouchKeyboardController: NSObject, NSApplicationDelegate {
             pendingAutoSince = now
             return
         }
-        if (now - pendingAutoSince) >= 0.55 {
+        if (now - pendingAutoSince) >= 0.45 {
             pendingAutoDeg = nil
             savedRotationBeforeLock = 0
             DisplayRotator.setRotation(target)
@@ -1938,6 +2169,10 @@ final class TouchKeyboardController: NSObject, NSApplicationDelegate {
         autoPopupItem = NSMenuItem(title: "Auto-Popup on Text Boxes", action: #selector(toggleAutoPopup), keyEquivalent: "")
         autoPopupItem.target = self
         menu.addItem(autoPopupItem)
+
+        floatingPillItem = NSMenuItem(title: "Show Floating Keyboard Pill", action: #selector(toggleFloatingPill), keyEquivalent: "")
+        floatingPillItem.target = self
+        menu.addItem(floatingPillItem)
 
         hideWithPhysicalItem = NSMenuItem(title: "Hide When Physical Keyboard Attached", action: #selector(toggleHideWithPhysical), keyEquivalent: "")
         hideWithPhysicalItem.target = self
@@ -2233,15 +2468,38 @@ final class TouchKeyboardController: NSObject, NSApplicationDelegate {
             name: NSNotification.Name("com.apple.screenIsUnlocked"),
             object: nil
         )
-        // Re-check focus right after any tap/click outside our keyboard so re-tapping a text box pops it back up.
-        globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseUp]) { [weak self] _ in
-            guard let self = self, !self.displayAsleep else { return }
+        // Zero-TCC text-box click detector: monitor mouseDown + mouseUp globally (works without Accessibility).
+        // Pops Touch Keyboard open immediately whenever the user taps/clicks an I-beam text field (or AX editable field).
+        globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp]) { [weak self] event in
+            guard let self = self, !self.displayAsleep, !self.screenLocked else { return }
             let loc = NSEvent.mouseLocation
             if self.panelShown && self.panel.frame.contains(loc) { return }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.07) { [weak self] in
-                guard let self = self, !self.displayAsleep else { return }
-                if self.autoPopupEnabled && SystemInspector.isEditableTextFocused() {
+            if self.edgeCapsule != nil && self.edgeCapsule.isVisible && self.edgeCapsule.frame.contains(loc) { return }
+
+            if event.type == .leftMouseDown {
+                self.mouseDownWasIBeam = SystemInspector.isIBeamCursorActive()
+                return
+            }
+
+            let downIBeam = self.mouseDownWasIBeam
+            self.mouseDownWasIBeam = false
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in
+                guard let self = self, !self.displayAsleep, !self.screenLocked else { return }
+                let physAttached = self.isPhysicalKeyboardAttachedCached(forceRefresh: true)
+                let trusted = SystemInspector.isAccessibilityTrusted(prompt: false)
+                let iBeamNow = downIBeam || SystemInspector.isIBeamCursorActive()
+                let axEditable = trusted ? SystemInspector.isEditableTextFocused() : false
+                let hitText = iBeamNow || axEditable
+
+                if self.autoPopupEnabled && !physAttached && hitText {
                     self.manualDismissed = false
+                    self.openedByIBeam = iBeamNow && !axEditable
+                    if !self.panelShown {
+                        self.showPanel()
+                    }
+                } else if !trusted && self.openedByIBeam && !self.manualShowOverride && self.panelShown && !hitText {
+                    self.openedByIBeam = false
+                    self.hidePanel()
                 }
                 self.evaluateFocusState()
             }
@@ -2254,6 +2512,7 @@ final class TouchKeyboardController: NSObject, NSApplicationDelegate {
             if (ProcessInfo.processInfo.systemUptime - KeySynthesizer.lastInjectedUptime) < 0.45 { return }
             if self.hideWhenPhysicalKeyboardAttached {
                 self.manualShowOverride = false
+                self.openedByIBeam = false
                 self.manualDismissed = true
                 if self.panelShown { self.hidePanel() }
             }
@@ -2264,27 +2523,15 @@ final class TouchKeyboardController: NSObject, NSApplicationDelegate {
         screenLocked = true
         syncAutoRotateState()
         if panelShown { hidePanel() }
-        // Hold 0-degree landscape on Lock Screen so Apple's built-in Accessibility Keyboard stays accurate.
-        let current = DisplayRotator.currentRotation()
-        if current != 0 {
-            savedRotationBeforeLock = current
-            DisplayRotator.setRotation(0)
-        }
+        updateEdgeCapsuleVisibility()
     }
 
     @objc private func handleScreenUnlocked() {
         screenLocked = false
-        let restore = savedRotationBeforeLock
         savedRotationBeforeLock = 0
-        if restore != 0 {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
-                DisplayRotator.setRotation(restore)
-                self?.syncAutoRotateState()
-                self?.evaluateFocusState()
-            }
-        } else {
-            syncAutoRotateState()
-        }
+        syncAutoRotateState()
+        updateEdgeCapsuleVisibility()
+        evaluateFocusState()
     }
 
     @objc private func handleDisplaySleep() {
@@ -2292,12 +2539,15 @@ final class TouchKeyboardController: NSObject, NSApplicationDelegate {
         stopPollTimer()
         syncAutoRotateState()
         if panelShown { hidePanel() }
+        updateEdgeCapsuleVisibility()
     }
 
     @objc private func handleDisplayWake() {
         displayAsleep = false
         startPollTimer()
         syncAutoRotateState()
+        let phys = isPhysicalKeyboardAttachedCached(forceRefresh: true)
+        updateEdgeCapsuleVisibility(physicalAttached: phys)
         evaluateFocusState()
     }
 
@@ -2311,32 +2561,44 @@ final class TouchKeyboardController: NSObject, NSApplicationDelegate {
 
     @objc private func screenChanged() {
         customOrigin = nil
+        edgePillOrigin = nil
         let target = defaultPanelFrame()
         panel.setFrame(target, display: true)
         rebuildKeys()
+        if edgeCapsule != nil {
+            edgeCapsule.setFrame(defaultEdgePillFrame(), display: true)
+        }
         let trusted = SystemInspector.isAccessibilityTrusted(prompt: false)
-        let physAttached = hideWhenPhysicalKeyboardAttached ? SystemInspector.isPhysicalKeyboardAttached() : false
+        let physAttached = isPhysicalKeyboardAttachedCached(forceRefresh: true)
         updateStatusMenu(trusted: trusted, physicalAttached: physAttached)
+        updateEdgeCapsuleVisibility(physicalAttached: physAttached)
     }
 
     private func evaluateFocusState() {
-        guard !displayAsleep else { return }
+        guard !displayAsleep, !screenLocked else { return }
         let trusted = SystemInspector.isAccessibilityTrusted(prompt: false)
-        let physAttached = hideWhenPhysicalKeyboardAttached ? SystemInspector.isPhysicalKeyboardAttached() : false
+        let physAttached = isPhysicalKeyboardAttachedCached()
         updateStatusMenu(trusted: trusted, physicalAttached: physAttached)
+        updateEdgeCapsuleVisibility(physicalAttached: physAttached)
+
+        if hideWhenPhysicalKeyboardAttached && physAttached {
+            openedByIBeam = false
+            if panelShown { hidePanel() }
+            return
+        }
 
         if manualShowOverride {
             if !panelShown { showPanel() }
             return
         }
 
-        guard autoPopupEnabled, trusted else {
+        guard autoPopupEnabled else {
             if panelShown { hidePanel() }
             return
         }
 
-        if hideWhenPhysicalKeyboardAttached && physAttached {
-            if panelShown { hidePanel() }
+        // Without Accessibility permission, zero-TCC I-beam click detection & floating pill manage open/close cleanly.
+        if !trusted {
             return
         }
 
@@ -2346,7 +2608,7 @@ final class TouchKeyboardController: NSObject, NSApplicationDelegate {
             if !manualDismissed && !panelShown {
                 showPanel()
             }
-        } else {
+        } else if !openedByIBeam {
             manualDismissed = false
             let now = ProcessInfo.processInfo.systemUptime
             if nonEditableSince == nil {
@@ -2368,6 +2630,7 @@ final class TouchKeyboardController: NSObject, NSApplicationDelegate {
         panel.orderFrontRegardless()
         panelShown = true
         togglePanelItem.title = "Hide Keyboard"
+        updateEdgeCapsuleVisibility()
 
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.16
@@ -2380,6 +2643,7 @@ final class TouchKeyboardController: NSObject, NSApplicationDelegate {
     private func hidePanel() {
         guard panelShown else { return }
         panelShown = false
+        openedByIBeam = false
         togglePanelItem.title = "Show Keyboard"
         let current = panel.frame
         let end = NSRect(x: current.origin.x, y: current.origin.y - 22, width: current.width, height: current.height)
@@ -2393,12 +2657,14 @@ final class TouchKeyboardController: NSObject, NSApplicationDelegate {
             DispatchQueue.main.async {
                 guard let self = self, !self.panelShown else { return }
                 self.panel.orderOut(nil)
+                self.updateEdgeCapsuleVisibility()
             }
         })
     }
 
     private func updateStatusMenu(trusted: Bool, physicalAttached: Bool = false) {
         autoPopupItem.state = autoPopupEnabled ? .on : .off
+        floatingPillItem?.state = showFloatingPill ? .on : .off
         hideWithPhysicalItem.state = hideWhenPhysicalKeyboardAttached ? .on : .off
         updateRotationUI()
 
@@ -2413,13 +2679,13 @@ final class TouchKeyboardController: NSObject, NSApplicationDelegate {
         let rotShort = (rot == 90 || rot == 270) ? "Portrait \(rot)°" : "Landscape \(rot)°"
         let lockTag = (rotationLocked || !autoRotateEnabled) ? "Locked" : "Auto"
         let vkbdReady = VkbdHidClient.shared.isAvailable
-        if !trusted {
-            let prefix = vkbdReady ? "Kernel HID Ready (Grant Accessibility for Auto-Popup)" : "Grant Accessibility Permission"
-            statusInfoItem.title = "\(prefix) · \(rotShort) (\(lockTag))"
-        } else if !autoPopupEnabled {
+        if !autoPopupEnabled {
             statusInfoItem.title = "Auto-Popup Off · \(rotShort) (\(lockTag))"
         } else if hideWhenPhysicalKeyboardAttached && physicalAttached {
             statusInfoItem.title = "Paused (Physical Keyboard) · \(rotShort) (\(lockTag))"
+        } else if !trusted {
+            let prefix = vkbdReady ? "Kernel HID + Click-to-Type Ready" : "Click-to-Type Ready"
+            statusInfoItem.title = "\(prefix) · \(rotShort) (\(lockTag))"
         } else {
             let prefix = vkbdReady ? "Kernel HID + Auto-Popup Active" : "Auto-Popup Active"
             statusInfoItem.title = "\(prefix) · \(rotShort) (\(lockTag))"
@@ -2429,10 +2695,12 @@ final class TouchKeyboardController: NSObject, NSApplicationDelegate {
     @objc private func togglePanelManual() {
         if panelShown {
             manualShowOverride = false
+            openedByIBeam = false
             manualDismissed = true
             hidePanel()
         } else {
             manualShowOverride = true
+            openedByIBeam = false
             manualDismissed = false
             showPanel()
         }
@@ -2441,12 +2709,20 @@ final class TouchKeyboardController: NSObject, NSApplicationDelegate {
     @objc private func toggleAutoPopup() {
         autoPopupEnabled.toggle()
         manualShowOverride = false
+        openedByIBeam = false
         manualDismissed = false
+        evaluateFocusState()
+    }
+
+    @objc private func toggleFloatingPill() {
+        showFloatingPill.toggle()
+        updateEdgeCapsuleVisibility()
         evaluateFocusState()
     }
 
     @objc private func toggleHideWithPhysical() {
         hideWhenPhysicalKeyboardAttached.toggle()
+        _ = isPhysicalKeyboardAttachedCached(forceRefresh: true)
         evaluateFocusState()
     }
 

@@ -218,6 +218,32 @@ def main():
     )
     (kb_app / 'Contents/Info.plist').write_bytes(plistlib.dumps(kb_info))
 
+    # Build native Apple-style AVFoundation Camera.app for Sheng Rear/Front UVC cameras.
+    cam_source = ROOT / 'scripts/camera/CameraApp.swift'
+    cam_app = out / 'Applications/Camera.app'
+    cam_bin = cam_app / 'Contents/MacOS'
+    cam_bin.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='sheng-camera-app-') as cam_tmp:
+        cam_main = Path(cam_tmp) / 'main.swift'
+        shutil.copy2(cam_source, cam_main)
+        run('xcrun', '--sdk', 'macosx', 'swiftc', '-swift-version', '5', '-O', '-target', 'arm64-apple-macos13.0',
+            '-framework', 'AppKit', '-framework', 'AVFoundation', '-framework', 'CoreMedia',
+            '-framework', 'QuartzCore', cam_main, '-o', cam_bin / 'Camera')
+    cam_info = dict(
+        CFBundleIdentifier='org.unixnu.camera',
+        CFBundleName='Camera',
+        CFBundleDisplayName='Camera',
+        CFBundleExecutable='Camera',
+        CFBundlePackageType='APPL',
+        CFBundleVersion='1',
+        CFBundleShortVersionString='1.0',
+        LSMinimumSystemVersion='13.0',
+        NSHighResolutionCapable=True,
+        NSCameraUsageDescription='Camera captures photos and videos using the built-in front and rear cameras.',
+        NSMicrophoneUsageDescription='Camera records audio when capturing video.',
+    )
+    (cam_app / 'Contents/Info.plist').write_bytes(plistlib.dumps(cam_info))
+
     # Native clients require system Bluetooth permissions, qualified on the target separately.
     # No platform-application, task-port, keychain, HCI or sandbox-bypass entitlement.
     pagesize = os.environ.get('UNIXNU_PAGE_SIZE', '16384')
@@ -232,7 +258,9 @@ def main():
         '--entitlements', ROOT / 'scripts/pen/status.entitlements', app)
     run('codesign', '--force', '--sign', '-', '--pagesize', pagesize,
         '--identifier', 'org.unixnu.touch-keyboard', kb_app)
-    verify_targets = [pressure, app, kb_app] + ([appex] if appex is not None else [])
+    run('codesign', '--force', '--sign', '-', '--pagesize', pagesize,
+        '--identifier', 'org.unixnu.camera', cam_app)
+    verify_targets = [pressure, app, kb_app, cam_app] + ([appex] if appex is not None else [])
     for target in verify_targets:
         run('codesign', '--verify', '--strict', target)
 
@@ -249,10 +277,10 @@ def main():
     (agents / 'org.unixnu.touch-keyboard.plist').write_bytes(plistlib.dumps(kb_agent))
 
     extra_headers = [motion_header, settings_header] + ([ble_header] if ble_header.is_file() else [])
-    sources = [ROOT / 'scripts/focus-pen.c', kb_source, Path(__file__)] + extra_headers + sorted((ROOT / 'scripts/pen').rglob('*'))
+    sources = [ROOT / 'scripts/focus-pen.c', kb_source, cam_source, Path(__file__)] + extra_headers + sorted((ROOT / 'scripts/pen').rglob('*'))
     sources = {str(path.relative_to(ROOT)): sha(path) for path in sources if path.is_file() and '__pycache__' not in path.parts}
     files = {str(path.relative_to(out)): sha(path) for path in sorted(out.rglob('*')) if path.is_file()}
-    runtime_ids = ['org.unixnu.focus-pen', 'org.unixnu.xiaomi-pen-status', 'org.unixnu.touch-keyboard']
+    runtime_ids = ['org.unixnu.focus-pen', 'org.unixnu.xiaomi-pen-status', 'org.unixnu.touch-keyboard', 'org.unixnu.camera']
     if live_activity_enabled:
         runtime_ids.append('org.unixnu.xiaomi-pen-status.live-activity')
     manifest = dict(
@@ -270,7 +298,7 @@ def main():
         sdk=subprocess.check_output(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], text=True).strip(),
     )
     (out / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
-    print(json.dumps(dict(out=str(out), target=args.target, compiled=4 if live_activity_enabled else 3,
+    print(json.dumps(dict(out=str(out), target=args.target, compiled=5 if live_activity_enabled else 4,
                           live_activity_enabled=live_activity_enabled,
                           live_activity_sdk_version=la_sdk['sdk_version'] if live_activity_enabled else None,
                           installed=False)))

@@ -72,12 +72,18 @@ private final class DragBarView: NSView {
     var onDragDelta: ((NSPoint) -> Void)?
     var onDoubleClick: (() -> Void)?
     var onRotateTap: (() -> Void)?
+    var onRotationLockTap: (() -> Void)?
+    var rotationLocked: Bool = false { didSet { needsDisplay = true } }
     private var dragStartScreen: NSPoint?
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     private var rotateButtonRect: NSRect {
-        NSRect(x: bounds.width - 52, y: 1, width: 42, height: bounds.height - 2)
+        NSRect(x: bounds.width - 48, y: 1, width: 38, height: bounds.height - 2)
+    }
+
+    private var lockButtonRect: NSRect {
+        NSRect(x: bounds.width - 92, y: 1, width: 40, height: bounds.height - 2)
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -92,6 +98,20 @@ private final class DragBarView: NSView {
         )
         NSColor.labelColor.withAlphaComponent(0.28).setFill()
         NSBezierPath(roundedRect: rect, xRadius: pillH * 0.5, yRadius: pillH * 0.5).fill()
+
+        let lockRect = lockButtonRect
+        let lockAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 10.5, weight: .semibold),
+            .foregroundColor: rotationLocked
+                ? NSColor.controlAccentColor
+                : NSColor.labelColor.withAlphaComponent(0.55),
+        ]
+        let lockLabel = (rotationLocked ? "LOCK" : "AUTO") as NSString
+        let lockSize = lockLabel.size(withAttributes: lockAttrs)
+        lockLabel.draw(
+            at: NSPoint(x: lockRect.midX - lockSize.width * 0.5, y: lockRect.midY - lockSize.height * 0.5),
+            withAttributes: lockAttrs
+        )
 
         let btnRect = rotateButtonRect
         let attrs: [NSAttributedString.Key: Any] = [
@@ -108,6 +128,10 @@ private final class DragBarView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
+        if lockButtonRect.contains(pt) {
+            onRotationLockTap?()
+            return
+        }
         if rotateButtonRect.contains(pt) {
             onRotateTap?()
             return
@@ -730,6 +754,85 @@ private enum DisplayRotator {
     }
 }
 
+// MARK: - Hardware Accelerometer / QSH Auto-Rotate Sensor
+
+private enum HardwareOrientationSensor {
+    struct Sample {
+        let stage: Int
+        let enabled: Bool
+        let deviceOrient: Int
+        let ax: Int
+        let ay: Int
+        let az: Int
+        let samples: Int
+    }
+
+    @discardableResult
+    static func setStreamEnabled(_ enabled: Bool) -> Bool {
+        var val: Int32 = enabled ? 1 : 0
+        return sysctlbyname("kern.unixnu_orient_enable", nil, nil, &val, MemoryLayout<Int32>.size) == 0
+    }
+
+    static func readSample() -> Sample? {
+        var len: Int = 0
+        guard sysctlbyname("kern.unixnu_orient", nil, &len, nil, 0) == 0, len > 1, len <= 512 else {
+            return nil
+        }
+        var buf = [CChar](repeating: 0, count: len)
+        var outLen = len
+        guard sysctlbyname("kern.unixnu_orient", &buf, &outLen, nil, 0) == 0 else { return nil }
+        let text = String(cString: buf)
+        var kv: [String: Int] = [:]
+        for token in text.split(whereSeparator: { $0 == " " || $0 == "\n" || $0 == "\r" }) {
+            let parts = token.split(separator: "=", maxSplits: 1)
+            if parts.count == 2, let v = Int(parts[1]) {
+                kv[String(parts[0])] = v
+            }
+        }
+        guard let st = kv["st"] else { return nil }
+        return Sample(
+            stage: st,
+            enabled: (kv["en"] ?? 0) != 0,
+            deviceOrient: kv["do"] ?? -1,
+            ax: kv["ax"] ?? 0,
+            ay: kv["ay"] ?? 0,
+            az: kv["az"] ?? 0,
+            samples: kv["smp"] ?? 0
+        )
+    }
+
+    /// Infer target macOS display rotation (0, 90, 180, 270) from QSH device_orient or 3-axis gravity (milli-m/s^2).
+    /// Returns nil when flat on a table or inside the diagonal hysteresis zone.
+    static func targetRotation(from sample: Sample) -> Int? {
+        // Prefer Qualcomm's hardware-fused on-change device_orient state when valid (0..3).
+        switch sample.deviceOrient {
+        case 0: return 0
+        case 1: return 90
+        case 2: return 180
+        case 3: return 270
+        default: break
+        }
+        guard sample.samples > 0 else { return nil }
+        let ax = sample.ax
+        let ay = sample.ay
+        let az = sample.az
+        let absX = abs(ax)
+        let absY = abs(ay)
+        let absZ = abs(az)
+        // Ignore when tablet is lying nearly flat face-up or face-down (1g ~ 9806 milli-m/s^2).
+        if absZ > 7200 { return nil }
+        let primaryThreshold = 5800
+        let dominanceMargin = 1800
+        if absY >= primaryThreshold && absY > absX + dominanceMargin {
+            return ay > 0 ? 0 : 180
+        }
+        if absX >= primaryThreshold && absX > absY + dominanceMargin {
+            return ax > 0 ? 90 : 270
+        }
+        return nil
+    }
+}
+
 // MARK: - Accessibility & Physical Keyboard Inspection
 
 private enum SystemInspector {
@@ -1148,18 +1251,29 @@ final class TouchKeyboardController: NSObject, NSApplicationDelegate {
     private enum PrefKeys {
         static let autoPopup = "AutoPopupEnabled"
         static let hideWithPhysicalKeyboard = "HideWhenPhysicalKeyboardAttached"
+        static let autoRotate = "AutoRotateEnabled"
+        static let rotationLocked = "RotationLocked"
     }
 
     private var statusItem: NSStatusItem!
+    private var rotationStatusItem: NSStatusItem!
+    private var rotationContextMenu: NSMenu!
     private var statusInfoItem: NSMenuItem!
     private var togglePanelItem: NSMenuItem!
     private var autoPopupItem: NSMenuItem!
     private var hideWithPhysicalItem: NSMenuItem!
+    private var autoRotateItem: NSMenuItem!
+    private var rotationLockItem: NSMenuItem!
     private var quickRotateItem: NSMenuItem!
     private var rotationItems: [Int: NSMenuItem] = [:]
+    private var rotMenuLockItem: NSMenuItem!
+    private var rotMenuAutoItem: NSMenuItem!
+    private var rotMenuSensorItem: NSMenuItem!
+    private var rotMenuAngles: [Int: NSMenuItem] = [:]
 
     private var panel: TouchKeyboardPanel!
     private var glassView: NSVisualEffectView!
+    private var dragBar: DragBarView!
     private var toolsBar: WritingToolsBarView!
     private var rowsContainer: NSView!
     private var keyButtons: [KeyButtonView] = []
@@ -1176,10 +1290,14 @@ final class TouchKeyboardController: NSObject, NSApplicationDelegate {
     private var nonEditableSince: TimeInterval?
 
     private var pollTimer: Timer?
+    private var orientTimer: Timer?
     private var globalMouseMonitor: Any?
     private var globalKeyMonitor: Any?
     private var displayAsleep: Bool = false
+    private var screenLocked: Bool = false
     private var savedRotationBeforeLock: Int = 0
+    private var pendingAutoDeg: Int?
+    private var pendingAutoSince: TimeInterval = 0
 
     private var autoPopupEnabled: Bool {
         get {
@@ -1201,8 +1319,29 @@ final class TouchKeyboardController: NSObject, NSApplicationDelegate {
         }
     }
 
+    private var autoRotateEnabled: Bool {
+        get {
+            if UserDefaults.standard.object(forKey: PrefKeys.autoRotate) == nil { return true }
+            return UserDefaults.standard.bool(forKey: PrefKeys.autoRotate)
+        }
+        set {
+            UserDefaults.standard.set(newValue, forKey: PrefKeys.autoRotate)
+        }
+    }
+
+    private var rotationLocked: Bool {
+        get {
+            if UserDefaults.standard.object(forKey: PrefKeys.rotationLocked) == nil { return false }
+            return UserDefaults.standard.bool(forKey: PrefKeys.rotationLocked)
+        }
+        set {
+            UserDefaults.standard.set(newValue, forKey: PrefKeys.rotationLocked)
+        }
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         buildStatusMenu()
+        buildRotationStatusItem()
         buildPanel()
         installObservers()
 
@@ -1211,6 +1350,12 @@ final class TouchKeyboardController: NSObject, NSApplicationDelegate {
         let physAttached = hideWhenPhysicalKeyboardAttached ? SystemInspector.isPhysicalKeyboardAttached() : false
         updateStatusMenu(trusted: trusted, physicalAttached: physAttached)
         startPollTimer()
+        syncAutoRotateState()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        stopOrientTimer()
+        HardwareOrientationSensor.setStreamEnabled(false)
     }
 
     private func startPollTimer() {
@@ -1225,6 +1370,151 @@ final class TouchKeyboardController: NSObject, NSApplicationDelegate {
     private func stopPollTimer() {
         pollTimer?.invalidate()
         pollTimer = nil
+    }
+
+    private func startOrientTimer() {
+        guard orientTimer == nil else { return }
+        let timer = Timer.scheduledTimer(withTimeInterval: 0.45, repeats: true) { [weak self] _ in
+            self?.pollHardwareOrientation()
+        }
+        timer.tolerance = 0.12
+        orientTimer = timer
+    }
+
+    private func stopOrientTimer() {
+        orientTimer?.invalidate()
+        orientTimer = nil
+        pendingAutoDeg = nil
+    }
+
+    private func syncAutoRotateState() {
+        let shouldRun = autoRotateEnabled && !rotationLocked && !displayAsleep && !screenLocked
+        HardwareOrientationSensor.setStreamEnabled(shouldRun)
+        if shouldRun {
+            startOrientTimer()
+        } else {
+            stopOrientTimer()
+        }
+        updateRotationUI()
+    }
+
+    private func pollHardwareOrientation() {
+        guard autoRotateEnabled, !rotationLocked, !displayAsleep, !screenLocked else { return }
+        guard let sample = HardwareOrientationSensor.readSample() else { return }
+        updateRotationSensorLabel(sample: sample)
+        guard let target = HardwareOrientationSensor.targetRotation(from: sample) else {
+            pendingAutoDeg = nil
+            return
+        }
+        let current = DisplayRotator.currentRotation()
+        if target == current {
+            pendingAutoDeg = nil
+            return
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        if pendingAutoDeg != target {
+            pendingAutoDeg = target
+            pendingAutoSince = now
+            return
+        }
+        if (now - pendingAutoSince) >= 0.55 {
+            pendingAutoDeg = nil
+            savedRotationBeforeLock = 0
+            DisplayRotator.setRotation(target)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+                self?.screenChanged()
+            }
+        }
+    }
+
+    private func buildRotationStatusItem() {
+        rotationStatusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        if let btn = rotationStatusItem.button {
+            btn.target = self
+            btn.action = #selector(rotationStatusButtonClicked(_:))
+            btn.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        }
+
+        let menu = NSMenu(title: "Display Rotation")
+        rotMenuSensorItem = NSMenuItem(title: "Auto-Rotate Ready", action: nil, keyEquivalent: "")
+        rotMenuSensorItem.isEnabled = false
+        menu.addItem(rotMenuSensorItem)
+        menu.addItem(.separator())
+
+        rotMenuLockItem = NSMenuItem(title: "Lock Display Rotation", action: #selector(toggleRotationLock), keyEquivalent: "")
+        rotMenuLockItem.target = self
+        menu.addItem(rotMenuLockItem)
+
+        rotMenuAutoItem = NSMenuItem(title: "Auto-Rotate (Hardware Sensor)", action: #selector(toggleAutoRotate), keyEquivalent: "")
+        rotMenuAutoItem.target = self
+        menu.addItem(rotMenuAutoItem)
+
+        menu.addItem(.separator())
+        for deg in [0, 90, 180, 270] {
+            let item = NSMenuItem(title: DisplayRotator.label(for: deg), action: #selector(selectOrientation(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = deg
+            menu.addItem(item)
+            rotMenuAngles[deg] = item
+        }
+        rotationContextMenu = menu
+        updateRotationUI()
+    }
+
+    private func updateRotationSensorLabel(sample: HardwareOrientationSensor.Sample?) {
+        guard let item = rotMenuSensorItem else { return }
+        if rotationLocked {
+            item.title = "Rotation Locked (Sensor Off)"
+        } else if !autoRotateEnabled {
+            item.title = "Auto-Rotate Off (Manual)"
+        } else if let s = sample {
+            if s.samples > 0 {
+                item.title = "Sensor Live (do=\(s.deviceOrient), \(s.samples) samples)"
+            } else if s.stage >= 4 {
+                item.title = "Sensor Armed (Tilt Tablet)"
+            } else {
+                item.title = "Sensor Initializing (st=\(s.stage))"
+            }
+        } else {
+            item.title = "Auto-Rotate Active"
+        }
+    }
+
+    private func updateRotationUI() {
+        let locked = rotationLocked || !autoRotateEnabled
+        dragBar?.rotationLocked = locked
+        if let btn = rotationStatusItem?.button {
+            let symName = locked ? "lock.rotation" : "lock.rotation.open"
+            let img = NSImage(systemSymbolName: symName, accessibilityDescription: locked ? "Rotation Locked" : "Auto-Rotate Unlocked")
+            img?.isTemplate = true
+            btn.image = img
+            if img == nil { btn.title = locked ? "RL" : "AR" }
+            btn.toolTip = locked
+                ? "Display Rotation Locked (Click to Unlock, Right-Click for Menu)"
+                : "Auto-Rotate Unlocked (Click to Lock Rotation, Right-Click for Menu)"
+        }
+        rotMenuLockItem?.state = rotationLocked ? .on : .off
+        rotMenuAutoItem?.state = autoRotateEnabled ? .on : .off
+        rotationLockItem?.state = rotationLocked ? .on : .off
+        autoRotateItem?.state = autoRotateEnabled ? .on : .off
+        let rot = DisplayRotator.currentRotation()
+        for (deg, item) in rotMenuAngles {
+            item.state = (deg == rot) ? .on : .off
+        }
+        updateRotationSensorLabel(sample: nil)
+    }
+
+    @objc private func rotationStatusButtonClicked(_ sender: NSStatusBarButton) {
+        let isRightClick = NSApp.currentEvent?.type == .rightMouseUp
+            || (NSApp.currentEvent?.modifierFlags.contains(.control) ?? false)
+        if isRightClick {
+            updateRotationUI()
+            rotationStatusItem.menu = rotationContextMenu
+            rotationStatusItem.button?.performClick(nil)
+            rotationStatusItem.menu = nil
+        } else {
+            toggleRotationLock()
+        }
     }
 
     private func buildStatusMenu() {
@@ -1258,6 +1548,14 @@ final class TouchKeyboardController: NSObject, NSApplicationDelegate {
         menu.addItem(resetPosItem)
 
         menu.addItem(.separator())
+
+        rotationLockItem = NSMenuItem(title: "Lock Display Rotation", action: #selector(toggleRotationLock), keyEquivalent: "")
+        rotationLockItem.target = self
+        menu.addItem(rotationLockItem)
+
+        autoRotateItem = NSMenuItem(title: "Auto-Rotate (Hardware Sensor)", action: #selector(toggleAutoRotate), keyEquivalent: "")
+        autoRotateItem.target = self
+        menu.addItem(autoRotateItem)
 
         quickRotateItem = NSMenuItem(title: "Rotate to Portrait (90°)", action: #selector(togglePortraitLandscape), keyEquivalent: "")
         quickRotateItem.target = self
@@ -1326,8 +1624,9 @@ final class TouchKeyboardController: NSObject, NSApplicationDelegate {
         glassView.layer?.borderWidth = 0.75
         glassView.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
 
-        let dragBar = DragBarView(frame: NSRect(x: 0, y: frame.height - 20, width: frame.width, height: 20))
+        dragBar = DragBarView(frame: NSRect(x: 0, y: frame.height - 20, width: frame.width, height: 20))
         dragBar.autoresizingMask = [.width, .minYMargin]
+        dragBar.rotationLocked = rotationLocked || !autoRotateEnabled
         dragBar.onDragDelta = { [weak self] delta in
             guard let self = self else { return }
             var origin = self.panel.frame.origin
@@ -1341,6 +1640,9 @@ final class TouchKeyboardController: NSObject, NSApplicationDelegate {
         }
         dragBar.onRotateTap = { [weak self] in
             self?.togglePortraitLandscape()
+        }
+        dragBar.onRotationLockTap = { [weak self] in
+            self?.toggleRotationLock()
         }
         glassView.addSubview(dragBar)
 
@@ -1558,6 +1860,8 @@ final class TouchKeyboardController: NSObject, NSApplicationDelegate {
     }
 
     @objc private func handleScreenLocked() {
+        screenLocked = true
+        syncAutoRotateState()
         if panelShown { hidePanel() }
         // Hold 0-degree landscape on Lock Screen so Apple's built-in Accessibility Keyboard stays accurate.
         let current = DisplayRotator.currentRotation()
@@ -1568,25 +1872,31 @@ final class TouchKeyboardController: NSObject, NSApplicationDelegate {
     }
 
     @objc private func handleScreenUnlocked() {
+        screenLocked = false
         let restore = savedRotationBeforeLock
         savedRotationBeforeLock = 0
         if restore != 0 {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
                 DisplayRotator.setRotation(restore)
+                self?.syncAutoRotateState()
                 self?.evaluateFocusState()
             }
+        } else {
+            syncAutoRotateState()
         }
     }
 
     @objc private func handleDisplaySleep() {
         displayAsleep = true
         stopPollTimer()
+        syncAutoRotateState()
         if panelShown { hidePanel() }
     }
 
     @objc private func handleDisplayWake() {
         displayAsleep = false
         startPollTimer()
+        syncAutoRotateState()
         evaluateFocusState()
     }
 
@@ -1689,6 +1999,7 @@ final class TouchKeyboardController: NSObject, NSApplicationDelegate {
     private func updateStatusMenu(trusted: Bool, physicalAttached: Bool = false) {
         autoPopupItem.state = autoPopupEnabled ? .on : .off
         hideWithPhysicalItem.state = hideWhenPhysicalKeyboardAttached ? .on : .off
+        updateRotationUI()
 
         let rot = DisplayRotator.currentRotation()
         for (deg, item) in rotationItems {
@@ -1699,14 +2010,15 @@ final class TouchKeyboardController: NSObject, NSApplicationDelegate {
             : "Rotate to Portrait (90°)"
 
         let rotShort = (rot == 90 || rot == 270) ? "Portrait \(rot)°" : "Landscape \(rot)°"
+        let lockTag = (rotationLocked || !autoRotateEnabled) ? "Locked" : "Auto"
         if !trusted {
-            statusInfoItem.title = "Grant Accessibility Permission · \(rotShort)"
+            statusInfoItem.title = "Grant Accessibility Permission · \(rotShort) (\(lockTag))"
         } else if !autoPopupEnabled {
-            statusInfoItem.title = "Auto-Popup Off · \(rotShort)"
+            statusInfoItem.title = "Auto-Popup Off · \(rotShort) (\(lockTag))"
         } else if hideWhenPhysicalKeyboardAttached && physicalAttached {
-            statusInfoItem.title = "Paused (Physical Keyboard) · \(rotShort)"
+            statusInfoItem.title = "Paused (Physical Keyboard) · \(rotShort) (\(lockTag))"
         } else {
-            statusInfoItem.title = "Auto-Popup Active · \(rotShort)"
+            statusInfoItem.title = "Auto-Popup Active · \(rotShort) (\(lockTag))"
         }
     }
 
@@ -1734,10 +2046,30 @@ final class TouchKeyboardController: NSObject, NSApplicationDelegate {
         evaluateFocusState()
     }
 
+    @objc private func toggleRotationLock() {
+        rotationLocked.toggle()
+        if !rotationLocked && !autoRotateEnabled {
+            autoRotateEnabled = true
+        }
+        syncAutoRotateState()
+        evaluateFocusState()
+    }
+
+    @objc private func toggleAutoRotate() {
+        autoRotateEnabled.toggle()
+        if autoRotateEnabled {
+            rotationLocked = false
+        }
+        syncAutoRotateState()
+        evaluateFocusState()
+    }
+
     @objc private func togglePortraitLandscape() {
         let cur = DisplayRotator.currentRotation()
         let next = (cur == 90 || cur == 270) ? 0 : 90
         savedRotationBeforeLock = 0
+        rotationLocked = true
+        syncAutoRotateState()
         DisplayRotator.setRotation(next)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
             self?.screenChanged()
@@ -1746,6 +2078,8 @@ final class TouchKeyboardController: NSObject, NSApplicationDelegate {
 
     @objc private func selectOrientation(_ sender: NSMenuItem) {
         savedRotationBeforeLock = 0
+        rotationLocked = true
+        syncAutoRotateState()
         DisplayRotator.setRotation(sender.tag)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
             self?.screenChanged()

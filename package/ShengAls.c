@@ -262,13 +262,19 @@ static void als_receive(void *ctx, QcomQrtr *q, uint32_t port, uint32_t node, ui
     }
 }
 
+static void orient_handle_service_event(uint32_t node, uint32_t port, int added);
+static void orient_notify_display(int active);
+static void orient_attach(void);
+
 static void als_service_event(void *ctx, QcomQrtr *q, uint32_t service, uint32_t instance,
                               uint32_t node, uint32_t port, int added)
 {
     (void)ctx;
     (void)q;
     (void)instance;
-    if (!gAls.mode || service != QSH_SNS_CLIENT_SVC_ID) return;
+    if (service != QSH_SNS_CLIENT_SVC_ID) return;
+    orient_handle_service_event(node, port, added);
+    if (!gAls.mode) return;
     if (!added) {
         gAls.svc_up = 0;
         gAls.suid_req_sent = 0;
@@ -307,10 +313,217 @@ void sheng_als_notify_manual(int32_t nits_16_16)
 
 void sheng_als_notify_display(int active)
 {
+    orient_notify_display(active);
     if (!__atomic_load_n(&gAls.mode, __ATOMIC_ACQUIRE)) return;
     const uint32_t next = active ? 1u : 0u;
     __atomic_store_n(&gAls.display_active, next, __ATOMIC_RELEASE);
     native_als_stats[14] = (int32_t)next;
+}
+
+/* ---- On-demand QSH hardware orientation / accelerometer client (port 0x4002) ----
+ * Enabled by default on macOS (orient=0 disables); off elsewhere so ALS host tests stay unchanged.
+ * Keeps both device_orient and accel sensors disabled until userspace turns on auto-rotate
+ * (sysctl -w kern.unixnu_orient_enable=1) and pauses streaming automatically when display turns off. */
+#define SHENG_ORIENT_CLIENT_PORT  0x4002u
+#define SHENG_ORIENT_DATA_TYPE    "device_orient"
+#define SHENG_ACCEL_DATA_TYPE     "accel"
+#define SHENG_ACCEL_RATE_2HZ_F32  0x40000000u /* IEEE-754 float 2.0f Hz */
+
+/* [0] mode, [1] stage (0 off, 1 hooked, 2 svc400, 3 suid req, 4 suid ok, 5 streaming, 6 samples),
+ * [2] stream_active, [3] device_orient state (-1 unknown, 0..3), [4] ax, [5] ay, [6] az (milli-m/s^2),
+ * [7] samples accepted, [8] errors. */
+volatile int32_t native_orient_stats[9];
+
+typedef struct {
+    uint32_t mode;
+    uint32_t remote_node;
+    uint32_t remote_port;
+    uint16_t txn;
+    uint8_t svc_up;
+    uint8_t has_do_suid;
+    uint8_t has_acc_suid;
+    uint8_t do_enabled;
+    uint8_t acc_enabled;
+    volatile uint32_t want_stream;
+    volatile uint32_t display_active;
+    QshSuid do_suid;
+    QshSuid acc_suid;
+} ShengOrientState;
+
+static ShengOrientState gOrient;
+
+static int orient_send_pb(const uint8_t *pb, size_t pb_len)
+{
+    uint8_t qmi[384];
+    if (!gOrient.svc_up || !pb || !pb_len || pb_len > 360u) return -1;
+    const size_t qlen = qsh_qmi_encode_sns_req(qmi, sizeof qmi, ++gOrient.txn, pb, (uint16_t)pb_len);
+    if (!qlen) { native_orient_stats[8]++; return -1; }
+    if (sheng_qrtr_send_data(SHENG_ORIENT_CLIENT_PORT, gOrient.remote_node, gOrient.remote_port, qmi, (uint32_t)qlen) != 0) {
+        native_orient_stats[8]++;
+        return -1;
+    }
+    return 0;
+}
+
+static void orient_apply_stream(void)
+{
+    uint8_t pb[160];
+    if (!gOrient.mode || !gOrient.svc_up) return;
+    const int should_run = (__atomic_load_n(&gOrient.want_stream, __ATOMIC_ACQUIRE) != 0u) &&
+                           (__atomic_load_n(&gOrient.display_active, __ATOMIC_ACQUIRE) != 0u);
+    if (should_run) {
+        if (gOrient.has_do_suid && !gOrient.do_enabled) {
+            const size_t n = qsh_pb_encode_on_change_enable(pb, sizeof pb, gOrient.do_suid);
+            if (n && orient_send_pb(pb, n) == 0) gOrient.do_enabled = 1;
+        }
+        if (gOrient.has_acc_suid && !gOrient.acc_enabled) {
+            const size_t n = qsh_pb_encode_sensor_cfg_ex(pb, sizeof pb, gOrient.acc_suid,
+                                                         SHENG_ACCEL_RATE_2HZ_F32,
+                                                         QSH_CLIENT_PROC_APSS, QSH_DELIVERY_NO_WAKEUP);
+            if (n && orient_send_pb(pb, n) == 0) gOrient.acc_enabled = 1;
+        }
+    } else {
+        if (gOrient.has_do_suid && gOrient.do_enabled) {
+            const size_t n = qsh_pb_encode_client_disable(pb, sizeof pb, gOrient.do_suid);
+            if (n) (void)orient_send_pb(pb, n);
+            gOrient.do_enabled = 0;
+        }
+        if (gOrient.has_acc_suid && gOrient.acc_enabled) {
+            const size_t n = qsh_pb_encode_client_disable(pb, sizeof pb, gOrient.acc_suid);
+            if (n) (void)orient_send_pb(pb, n);
+            gOrient.acc_enabled = 0;
+        }
+    }
+    const int active = (gOrient.do_enabled || gOrient.acc_enabled) ? 1 : 0;
+    native_orient_stats[2] = active;
+    if (active && native_orient_stats[1] < 5) native_orient_stats[1] = 5;
+}
+
+static void orient_receive(void *ctx, QcomQrtr *q, uint32_t port, uint32_t node, uint32_t from_port,
+                           const uint8_t *data, uint32_t length)
+{
+    (void)ctx; (void)q; (void)port; (void)node; (void)from_port;
+    if (!gOrient.mode || !data || !length) return;
+    if (data[0] != QSH_QMI_TYPE_IND) return;
+
+    const uint8_t *pb = NULL;
+    size_t pb_len = 0;
+    uint64_t client_id = 0;
+    if (qsh_qmi_extract_ind_pb(data, length, &client_id, &pb, &pb_len) != 0) {
+        native_orient_stats[8]++;
+        return;
+    }
+    QshEventParsed ev;
+    if (qsh_pb_parse_client_event(pb, pb_len, &ev) != 0) {
+        native_orient_stats[8]++;
+        return;
+    }
+    if (ev.has_suid_resp && (ev.found_suid.low != 0u || ev.found_suid.high != 0u)) {
+        if (str_eq(ev.suid_data_type, SHENG_ORIENT_DATA_TYPE)) {
+            gOrient.do_suid = ev.found_suid;
+            gOrient.has_do_suid = 1;
+            if (native_orient_stats[1] < 4) native_orient_stats[1] = 4;
+            orient_apply_stream();
+        } else if (str_eq(ev.suid_data_type, SHENG_ACCEL_DATA_TYPE)) {
+            gOrient.acc_suid = ev.found_suid;
+            gOrient.has_acc_suid = 1;
+            if (native_orient_stats[1] < 4) native_orient_stats[1] = 4;
+            orient_apply_stream();
+        }
+        return;
+    }
+    if (ev.has_orient_event && gOrient.has_do_suid && qsh_suid_eq(ev.src_suid, gOrient.do_suid)) {
+        native_orient_stats[3] = ev.orient_state;
+        native_orient_stats[7]++;
+        native_orient_stats[1] = 6;
+        return;
+    }
+    if (ev.has_sensor_data && ev.data_count >= 3u && gOrient.has_acc_suid && qsh_suid_eq(ev.src_suid, gOrient.acc_suid)) {
+        int32_t ax = 0, ay = 0, az = 0;
+        if (qsh_f32_bits_to_milli(ev.data_bits[0], &ax) &&
+            qsh_f32_bits_to_milli(ev.data_bits[1], &ay) &&
+            qsh_f32_bits_to_milli(ev.data_bits[2], &az)) {
+            native_orient_stats[4] = ax;
+            native_orient_stats[5] = ay;
+            native_orient_stats[6] = az;
+            native_orient_stats[7]++;
+            native_orient_stats[1] = 6;
+        }
+    }
+}
+
+static void orient_handle_service_event(uint32_t node, uint32_t port, int added)
+{
+    uint8_t pb[160];
+    if (!gOrient.mode) return;
+    if (!added) {
+        gOrient.svc_up = 0;
+        gOrient.has_do_suid = 0;
+        gOrient.has_acc_suid = 0;
+        gOrient.do_enabled = 0;
+        gOrient.acc_enabled = 0;
+        native_orient_stats[1] = 1;
+        native_orient_stats[2] = 0;
+        return;
+    }
+    if (gOrient.svc_up && gOrient.remote_node == node && gOrient.remote_port == port) return;
+    gOrient.remote_node = node;
+    gOrient.remote_port = port;
+    gOrient.svc_up = 1;
+    gOrient.has_do_suid = 0;
+    gOrient.has_acc_suid = 0;
+    gOrient.do_enabled = 0;
+    gOrient.acc_enabled = 0;
+    native_orient_stats[1] = 2;
+    size_t n = qsh_pb_encode_suid_lookup(pb, sizeof pb, SHENG_ORIENT_DATA_TYPE);
+    if (n && orient_send_pb(pb, n) == 0) native_orient_stats[1] = 3;
+    n = qsh_pb_encode_suid_lookup(pb, sizeof pb, SHENG_ACCEL_DATA_TYPE);
+    if (n && orient_send_pb(pb, n) == 0) native_orient_stats[1] = 3;
+}
+
+static void orient_notify_display(int active)
+{
+    if (!gOrient.mode) return;
+    __atomic_store_n(&gOrient.display_active, active ? 1u : 0u, __ATOMIC_RELEASE);
+    orient_apply_stream();
+}
+
+int sheng_orient_enabled(void)
+{
+    return gOrient.mode != 0u;
+}
+
+int sheng_orient_control(int set, int enable)
+{
+    if (!gOrient.mode) return -1;
+    if (!set) return (int)__atomic_load_n(&gOrient.want_stream, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&gOrient.want_stream, enable ? 1u : 0u, __ATOMIC_RELEASE);
+    orient_apply_stream();
+    return 0;
+}
+
+static void orient_attach(void)
+{
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    uint32_t mode = 1u;
+#else
+    uint32_t mode = 0u;
+#endif
+    if (&PE_parse_boot_argn) PE_parse_boot_argn("orient", &mode, (int)sizeof mode);
+    if (mode > 1u) mode = 1u;
+    gOrient = (ShengOrientState){0};
+    gOrient.mode = mode;
+    gOrient.display_active = 1u;
+    for (unsigned i = 0; i < 9u; ++i) native_orient_stats[i] = 0;
+    native_orient_stats[0] = (int32_t)mode;
+    native_orient_stats[3] = -1;
+    if (!mode) return;
+    if (sheng_qrtr_register_port(0u, 0u, SHENG_ORIENT_CLIENT_PORT, orient_receive, NULL) != 0) {
+        native_orient_stats[1] = -1;
+        gOrient.mode = 0u;
+        return;
+    }
+    native_orient_stats[1] = 1;
 }
 
 void sheng_als_attach(void)
@@ -330,13 +543,17 @@ void sheng_als_attach(void)
     gAlsPktPos = 0u;
     gAlsPktCount = 0u;
     native_als_pkt_log[0] = '\0';
-    if (!mode) return;
 
-    if (sheng_qrtr_register_port(0u, 0u, SHENG_ALS_CLIENT_PORT, als_receive, NULL) != 0) {
-        native_als_stats[1] = -1;
-        gAls.mode = 0u;
-        return;
+    if (mode) {
+        if (sheng_qrtr_register_port(0u, 0u, SHENG_ALS_CLIENT_PORT, als_receive, NULL) != 0) {
+            native_als_stats[1] = -1;
+            gAls.mode = 0u;
+        } else {
+            native_als_stats[1] = 1;
+        }
     }
-    sheng_qrtr_set_service_hook(als_service_event, NULL);
-    native_als_stats[1] = 1;
+    orient_attach();
+    if (gAls.mode || gOrient.mode) {
+        sheng_qrtr_set_service_hook(als_service_event, NULL);
+    }
 }

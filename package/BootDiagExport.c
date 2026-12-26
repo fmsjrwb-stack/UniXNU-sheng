@@ -1037,21 +1037,73 @@ static int unixnu_pm_settings SYSCTL_HANDLER_ARGS {
   const size_t len = (size_t)n < sizeof text ? (size_t)n : sizeof text - 1;
   return SYSCTL_OUT(req, text, len + 1);
 }
+extern volatile int32_t native_camera_stats[16] __attribute__((weak_import));
 extern size_t sheng_uvc_report(char *dst, size_t cap) __attribute__((weak_import));
 
 static int unixnu_cam_diag SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
-  if (!&sheng_uvc_report) return ENOTSUP;
-  char text[384];
-  const size_t n = sheng_uvc_report(text, sizeof text);
-  if (!n) return ENOTSUP;
-  const size_t len = n < sizeof text ? n : sizeof text - 1;
-  text[len] = '\0';
-  return SYSCTL_OUT(req, text, len + 1);
+  if (!&sheng_uvc_report && !&native_camera_stats) return ENOTSUP;
+  char text[512];
+  size_t at = 0;
+  if (&native_camera_stats) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wformat-nonliteral"
+    static const char f_cam[] BDE_DC =
+        "cam: st=%d rpmh=0x%x r=%d(0x%x/e%d/f%d/i%d) f=%d(0x%x/e%d/f%d/i%d) smmu=%d cci=0x%x\n";
+    const volatile int32_t *c = native_camera_stats;
+    int n = snprintf(text + at, sizeof text - at, f_cam,
+                     c[0], (unsigned)c[1], c[2], (unsigned)c[3], c[4], c[10], c[12],
+                     c[5], (unsigned)c[6], c[7], c[11], c[13], c[14], (unsigned)c[15]);
+#pragma clang diagnostic pop
+    if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
+  }
+  if (&sheng_uvc_report && at + 1 < sizeof text) {
+    const size_t u = sheng_uvc_report(text + at, sizeof text - at);
+    if (u > 0) at += u < sizeof text - at ? u : sizeof text - at - 1;
+  }
+  if (!at) return ENOTSUP;
+  text[at] = '\0';
+  return SYSCTL_OUT(req, text, at + 1);
 }
-static const char d_cam_diag[] BDE_DC = "Virtual UVC camera controller diagnostics";
+static const char d_cam_diag[] BDE_DC = "QcomCamera and Virtual UVC controller diagnostics";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_cam_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
             NULL, 0, unixnu_cam_diag, "A", d_cam_diag);
+
+extern volatile int32_t native_orient_stats[9] __attribute__((weak_import));
+extern int sheng_orient_control(int set, int enable) __attribute__((weak_import));
+
+static int unixnu_orient SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&native_orient_stats) return ENOTSUP;
+  char text[160];
+  const volatile int32_t *o = native_orient_stats;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wformat-nonliteral"
+  static const char f_ori[] BDE_DC = "m=%d st=%d en=%d do=%d ax=%d ay=%d az=%d smp=%d err=%d\n";
+  const int n = snprintf(text, sizeof text, f_ori,
+                         o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7], o[8]);
+#pragma clang diagnostic pop
+  if (n <= 0) return ENOTSUP;
+  const size_t len = (size_t)n < sizeof text ? (size_t)n : sizeof text - 1;
+  return SYSCTL_OUT(req, text, len + 1);
+}
+static const char d_orient[] BDE_DC = "Read-only QSH hardware orientation and accelerometer state (milli-m/s^2)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_orient, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_orient, "A", d_orient);
+
+static int unixnu_orient_enable SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&sheng_orient_control) return ENOTSUP;
+  int value = sheng_orient_control(0, 0);
+  if (value < 0) return ENOTSUP;
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  if (value != 0 && value != 1) return EINVAL;
+  return sheng_orient_control(1, value) < 0 ? ENOTSUP : 0;
+}
+static const char d_orient_en[] BDE_DC = "Enable/disable QSH hardware orientation stream (0=locked/off, 1=auto-rotate)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_orient_enable, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_orient_enable, "I", d_orient_en);
 
 extern volatile int32_t native_dpu9_ubwc_mode __attribute__((weak_import));
 extern bool native_dpu_ubwc_ready(void) __attribute__((weak_import));

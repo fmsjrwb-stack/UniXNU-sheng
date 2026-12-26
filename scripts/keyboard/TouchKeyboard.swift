@@ -8,6 +8,7 @@ import ApplicationServices
 import Darwin
 import Foundation
 import IOKit
+import IOKit.hid
 import ObjectiveC
 import QuartzCore
 
@@ -645,12 +646,284 @@ private enum KeyboardLayouts {
     ]
 }
 
+// MARK: - Kernel Virtual Keyboard Client (ShengVkbdDevice, Zero-TCC HID Injection)
+
+private final class VkbdHidClient {
+    static let shared = VkbdHidClient()
+
+    private let lock = NSLock()
+    private var device: IOHIDDevice?
+    private var lastOpenAttempt: TimeInterval = 0
+    private var preferStrippedReportID: Bool = false
+
+    private init() {}
+
+    private func ioProp(_ service: io_registry_entry_t, _ key: String) -> Any? {
+        IORegistryEntryCreateCFProperty(service, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
+    }
+
+    private func sendPacket(_ dev: IOHIDDevice, packet: [UInt8], stripped: Bool) -> IOReturn {
+        packet.withUnsafeBufferPointer { buf -> IOReturn in
+            guard let base = buf.baseAddress else { return kIOReturnBadArgument }
+            if stripped {
+                guard buf.count > 1 else { return kIOReturnBadArgument }
+                return IOHIDDeviceSetReport(dev, kIOHIDReportTypeFeature, CFIndex(7), base.advanced(by: 1), CFIndex(buf.count - 1))
+            }
+            return IOHIDDeviceSetReport(dev, kIOHIDReportTypeFeature, CFIndex(7), base, CFIndex(buf.count))
+        }
+    }
+
+    private func sendFeatureLocked(_ dev: IOHIDDevice, packet: [UInt8]) -> IOReturn {
+        var kr = sendPacket(dev, packet: packet, stripped: preferStrippedReportID)
+        if kr != kIOReturnSuccess {
+            let alt = !preferStrippedReportID
+            let kr2 = sendPacket(dev, packet: packet, stripped: alt)
+            if kr2 == kIOReturnSuccess {
+                preferStrippedReportID = alt
+                kr = kr2
+            }
+        }
+        return kr
+    }
+
+    private func ensureOpenLocked() -> IOHIDDevice? {
+        if let dev = device { return dev }
+        let now = ProcessInfo.processInfo.systemUptime
+        if now - lastOpenAttempt < 0.5 { return nil }
+        lastOpenAttempt = now
+
+        guard let match = IOServiceMatching("IOHIDDevice") else { return nil }
+        var iterator: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, match, &iterator) == KERN_SUCCESS else {
+            return nil
+        }
+        defer { IOObjectRelease(iterator) }
+
+        let probe: [UInt8] = [7, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        while true {
+            let service = IOIteratorNext(iterator)
+            if service == 0 { break }
+            defer { IOObjectRelease(service) }
+
+            let isCtrlProp = (ioProp(service, "ShengVkbdCtrl") as? NSNumber)?.boolValue ?? false
+            let vid = (ioProp(service, "VendorID") as? NSNumber)?.intValue ?? 0
+            let pid = (ioProp(service, "ProductID") as? NSNumber)?.intValue ?? 0
+            guard isCtrlProp || (vid == 0x27c6 && pid == 0x9969) else { continue }
+
+            guard let dev = IOHIDDeviceCreate(kCFAllocatorDefault, service) else { continue }
+            guard IOHIDDeviceOpen(dev, IOOptionBits(0)) == kIOReturnSuccess else { continue }
+
+            if sendFeatureLocked(dev, packet: probe) == kIOReturnSuccess {
+                device = dev
+                return dev
+            }
+            IOHIDDeviceClose(dev, IOOptionBits(0))
+        }
+        return nil
+    }
+
+    var isAvailable: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return ensureOpenLocked() != nil
+    }
+
+    func sendKeyState(mods: UInt8, usage: UInt8) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let dev = ensureOpenLocked() else { return false }
+        let pkt: [UInt8] = [7, 1, mods, usage, 0, 0, 0, 0, 0, 0, 0, 0]
+        var kr = sendFeatureLocked(dev, packet: pkt)
+        if kr != kIOReturnSuccess {
+            IOHIDDeviceClose(dev, IOOptionBits(0))
+            device = nil
+            lastOpenAttempt = 0
+            if let reopened = ensureOpenLocked() {
+                kr = sendFeatureLocked(reopened, packet: pkt)
+            }
+        }
+        return kr == kIOReturnSuccess
+    }
+
+    func releaseAll() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let dev = device else { return }
+        let pkt: [UInt8] = [7, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        _ = sendFeatureLocked(dev, packet: pkt)
+    }
+}
+
 // MARK: - Key Synthesis
 
 private enum KeySynthesizer {
     static let syntheticMagic: Int64 = 0x544B4231 // "TKB1"
+    static var lastInjectedUptime: TimeInterval = 0
+
+    private static let modCtrl: UInt8 = 0x01
+    private static let modShift: UInt8 = 0x02
+    private static let modAlt: UInt8 = 0x04
+    private static let modCmd: UInt8 = 0x08
+
+    private static func hidMods(from flags: CGEventFlags) -> UInt8 {
+        var m: UInt8 = 0
+        if flags.contains(.maskControl) { m |= modCtrl }
+        if flags.contains(.maskShift) { m |= modShift }
+        if flags.contains(.maskAlternate) { m |= modAlt }
+        if flags.contains(.maskCommand) { m |= modCmd }
+        return m
+    }
+
+    private static func hidUsage(forCGKeyCode code: CGKeyCode) -> UInt8? {
+        switch code {
+        case 0x00: return 0x04 // a
+        case 0x0B: return 0x05 // b
+        case 0x08: return 0x06 // c
+        case 0x02: return 0x07 // d
+        case 0x0E: return 0x08 // e
+        case 0x03: return 0x09 // f
+        case 0x05: return 0x0A // g
+        case 0x04: return 0x0B // h
+        case 0x22: return 0x0C // i
+        case 0x26: return 0x0D // j
+        case 0x28: return 0x0E // k
+        case 0x25: return 0x0F // l
+        case 0x2E: return 0x10 // m
+        case 0x2D: return 0x11 // n
+        case 0x1F: return 0x12 // o
+        case 0x23: return 0x13 // p
+        case 0x0C: return 0x14 // q
+        case 0x0F: return 0x15 // r
+        case 0x01: return 0x16 // s
+        case 0x11: return 0x17 // t
+        case 0x20: return 0x18 // u
+        case 0x09: return 0x19 // v
+        case 0x0D: return 0x1A // w
+        case 0x07: return 0x1B // x
+        case 0x10: return 0x1C // y
+        case 0x06: return 0x1D // z
+        case 0x12: return 0x1E // 1
+        case 0x13: return 0x1F // 2
+        case 0x14: return 0x20 // 3
+        case 0x15: return 0x21 // 4
+        case 0x17: return 0x22 // 5
+        case 0x16: return 0x23 // 6
+        case 0x1A: return 0x24 // 7
+        case 0x1C: return 0x25 // 8
+        case 0x19: return 0x26 // 9
+        case 0x1D: return 0x27 // 0
+        case 0x24: return 0x28 // Return
+        case 0x35: return 0x29 // Escape
+        case 0x33: return 0x2A // Backspace
+        case 0x30: return 0x2B // Tab
+        case 0x31: return 0x2C // Space
+        case 0x1B: return 0x2D // -
+        case 0x18: return 0x2E // =
+        case 0x21: return 0x2F // [
+        case 0x1E: return 0x30 // ]
+        case 0x2A: return 0x31 // backslash
+        case 0x29: return 0x33 // ;
+        case 0x27: return 0x34 // '
+        case 0x32: return 0x35 // `
+        case 0x2B: return 0x36 // ,
+        case 0x2F: return 0x37 // .
+        case 0x2C: return 0x38 // /
+        case 0x7C: return 0x4F // Right Arrow
+        case 0x7B: return 0x50 // Left Arrow
+        case 0x7D: return 0x51 // Down Arrow
+        case 0x7E: return 0x52 // Up Arrow
+        default: return nil
+        }
+    }
+
+    private static func hidChord(forChar ch: Character) -> (usage: UInt8, mods: UInt8)? {
+        guard let ascii = ch.asciiValue else { return nil }
+        if ascii >= 97 && ascii <= 122 { // 'a'..'z'
+            return (UInt8(0x04 + (ascii - 97)), 0)
+        }
+        if ascii >= 65 && ascii <= 90 { // 'A'..'Z'
+            return (UInt8(0x04 + (ascii - 65)), modShift)
+        }
+        if ascii >= 49 && ascii <= 57 { // '1'..'9'
+            return (UInt8(0x1E + (ascii - 49)), 0)
+        }
+        switch ch {
+        case "0": return (0x27, 0)
+        case "\n", "\r": return (0x28, 0)
+        case "\t": return (0x2B, 0)
+        case " ": return (0x2C, 0)
+        case "!": return (0x1E, modShift)
+        case "@": return (0x1F, modShift)
+        case "#": return (0x20, modShift)
+        case "$": return (0x21, modShift)
+        case "%": return (0x22, modShift)
+        case "^": return (0x23, modShift)
+        case "&": return (0x24, modShift)
+        case "*": return (0x25, modShift)
+        case "(": return (0x26, modShift)
+        case ")": return (0x27, modShift)
+        case "-": return (0x2D, 0)
+        case "_": return (0x2D, modShift)
+        case "=": return (0x2E, 0)
+        case "+": return (0x2E, modShift)
+        case "[": return (0x2F, 0)
+        case "{": return (0x2F, modShift)
+        case "]": return (0x30, 0)
+        case "}": return (0x30, modShift)
+        case "\\": return (0x31, 0)
+        case "|": return (0x31, modShift)
+        case ";": return (0x33, 0)
+        case ":": return (0x33, modShift)
+        case "'": return (0x34, 0)
+        case "\"": return (0x34, modShift)
+        case "`": return (0x35, 0)
+        case "~": return (0x35, modShift)
+        case ",": return (0x36, 0)
+        case "<": return (0x36, modShift)
+        case ".": return (0x37, 0)
+        case ">": return (0x37, modShift)
+        case "/": return (0x38, 0)
+        case "?": return (0x38, modShift)
+        default: return nil
+        }
+    }
+
+    @discardableResult
+    private static func tapHid(usage: UInt8, mods: UInt8) -> Bool {
+        lastInjectedUptime = ProcessInfo.processInfo.systemUptime
+        if mods != 0 {
+            guard VkbdHidClient.shared.sendKeyState(mods: mods, usage: 0) else { return false }
+            usleep(3_000)
+        }
+        guard VkbdHidClient.shared.sendKeyState(mods: mods, usage: usage) else { return false }
+        usleep(6_000)
+        _ = VkbdHidClient.shared.sendKeyState(mods: 0, usage: 0)
+        lastInjectedUptime = ProcessInfo.processInfo.systemUptime
+        return true
+    }
+
+    private static func pasteUnicodeViaVkbd(_ text: String) -> Bool {
+        guard VkbdHidClient.shared.isAvailable else { return false }
+        let pb = NSPasteboard.general
+        let saved = pb.string(forType: .string)
+        pb.clearContents()
+        pb.setString(text, forType: .string)
+        let ok = tapHid(usage: 0x19, mods: modCmd) // Cmd+V
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
+            if let prev = saved {
+                pb.clearContents()
+                pb.setString(prev, forType: .string)
+            }
+        }
+        return ok
+    }
 
     static func sendKeyCode(_ code: CGKeyCode, flags: CGEventFlags = []) {
+        if let usage = hidUsage(forCGKeyCode: code),
+           tapHid(usage: usage, mods: hidMods(from: flags)) {
+            return
+        }
+        lastInjectedUptime = ProcessInfo.processInfo.systemUptime
         let source = CGEventSource(stateID: .hidSystemState)
         guard let down = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: true),
               let up = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: false) else {
@@ -665,12 +938,51 @@ private enum KeySynthesizer {
     }
 
     static func sendText(_ text: String, keyCode: CGKeyCode?, commandHeld: Bool) {
-        if commandHeld, let code = keyCode {
-            sendKeyCode(code, flags: [.maskCommand])
+        if commandHeld {
+            if let code = keyCode {
+                sendKeyCode(code, flags: [.maskCommand])
+                return
+            }
+            if let first = text.first, let chord = hidChord(forChar: first),
+               tapHid(usage: chord.usage, mods: modCmd) {
+                return
+            }
+        }
+
+        // Fast zero-TCC kernel HID path for all ASCII characters and multi-char keys (.com, .org).
+        var chords: [(UInt8, UInt8)] = []
+        chords.reserveCapacity(text.count)
+        var allAsciiMapped = !text.isEmpty
+        for ch in text {
+            if let c = hidChord(forChar: ch) {
+                chords.append(c)
+            } else {
+                allAsciiMapped = false
+                break
+            }
+        }
+        if allAsciiMapped {
+            var allSent = true
+            for (idx, chord) in chords.enumerated() {
+                if !tapHid(usage: chord.0, mods: chord.1) {
+                    allSent = false
+                    break
+                }
+                if idx + 1 < chords.count {
+                    usleep(3_000)
+                }
+            }
+            if allSent { return }
+        }
+
+        // Non-ASCII symbols (€, £, ¥, ৳, •, …, —): paste through kernel Cmd+V when Accessibility isn't granted.
+        if !AXIsProcessTrusted(), pasteUnicodeViaVkbd(text) {
             return
         }
+
         let utf16 = Array(text.utf16)
         guard !utf16.isEmpty else { return }
+        lastInjectedUptime = ProcessInfo.processInfo.systemUptime
         let vk = keyCode ?? 0
         let source = CGEventSource(stateID: .hidSystemState)
         guard let down = CGEvent(keyboardEventSource: source, virtualKey: vk, keyDown: true),
@@ -686,19 +998,26 @@ private enum KeySynthesizer {
     }
 }
 
-// MARK: - Tablet Display Rotation (MonitorPanel.framework)
+// MARK: - Tablet Display Rotation (SkyLight SLSSetDisplayRotation + MonitorPanel Fallback)
 
 private enum DisplayRotator {
-    private static var loadedFramework = false
+    private typealias SLSRotationFn = @convention(c) (CGDirectDisplayID, UInt32) -> CGError
 
-    private static func ensureLoaded() {
-        if loadedFramework { return }
-        loadedFramework = true
-        _ = dlopen("/System/Library/PrivateFrameworks/MonitorPanel.framework/MonitorPanel", RTLD_LAZY)
+    static func builtinDisplayID() -> CGDirectDisplayID {
+        var displays = [CGDirectDisplayID](repeating: 0, count: 8)
+        var count: UInt32 = 0
+        if CGGetOnlineDisplayList(8, &displays, &count) == .success {
+            for i in 0..<Int(count) {
+                if CGDisplayIsBuiltin(displays[i]) != 0 {
+                    return displays[i]
+                }
+            }
+        }
+        return CGMainDisplayID()
     }
 
     static func currentRotation() -> Int {
-        let raw = Int(CGDisplayRotation(CGMainDisplayID()).rounded())
+        let raw = Int(CGDisplayRotation(builtinDisplayID()).rounded())
         let normalized = ((raw % 360) + 360) % 360
         switch normalized {
         case 45..<135: return 90
@@ -717,39 +1036,110 @@ private enum DisplayRotator {
         }
     }
 
+    private static func findMode(width: Int, height: Int, hidpiOnly: Bool, display: CGDirectDisplayID) -> CGDisplayMode? {
+        let opts = [kCGDisplayShowDuplicateLowResolutionModes as String: true] as CFDictionary
+        guard let modes = CGDisplayCopyAllDisplayModes(display, opts) as? [CGDisplayMode] else { return nil }
+        var best: CGDisplayMode?
+        var bestAreaDiff = Int.max
+        for m in modes {
+            let mw = m.width
+            let mh = m.height
+            if mw != width || mh != height { continue }
+            if hidpiOnly && m.pixelWidth != mw * 2 { continue }
+            let areaDiff = abs(m.pixelWidth * m.pixelHeight - width * height * 4)
+            if areaDiff < bestAreaDiff {
+                bestAreaDiff = areaDiff
+                best = m
+            }
+        }
+        return best
+    }
+
+    private static func preserveHiDPISize(display: CGDirectDisplayID, prevW: Int, prevH: Int, targetDeg: Int) {
+        let wasLandscape = prevW >= prevH
+        let nowLandscape = (targetDeg % 180 == 0)
+        let tw = (wasLandscape == nowLandscape) ? prevW : prevH
+        let th = (wasLandscape == nowLandscape) ? prevH : prevW
+        let cur = CGDisplayCopyDisplayMode(display)
+        if cur?.width == tw && cur?.height == th { return }
+
+        guard let mode = findMode(width: tw, height: th, hidpiOnly: true, display: display)
+            ?? findMode(width: tw, height: th, hidpiOnly: false, display: display) else {
+            return
+        }
+        var cfg: CGDisplayConfigRef?
+        CGBeginDisplayConfiguration(&cfg)
+        guard let cfg = cfg else { return }
+        CGConfigureDisplayWithDisplayMode(cfg, display, mode, nil)
+        _ = CGCompleteDisplayConfiguration(cfg, CGConfigureOption(rawValue: 1))
+    }
+
+    private static func applySkyLight(display: CGDirectDisplayID, deg: Int) -> Bool {
+        guard let handle = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_NOW),
+              let sym = dlsym(handle, "SLSSetDisplayRotation") else {
+            return false
+        }
+        let fn = unsafeBitCast(sym, to: SLSRotationFn.self)
+        return fn(display, UInt32(deg)) == .success
+    }
+
+    private static func applyMonitorPanel(display: CGDirectDisplayID, deg: Int) -> Bool {
+        _ = dlopen("/System/Library/PrivateFrameworks/MonitorPanel.framework/MonitorPanel", RTLD_NOW)
+        guard let mgrCls = NSClassFromString("MPDisplayMgr") as? NSObject.Type else { return false }
+        let mgr = mgrCls.init()
+        guard let msgSendRaw = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "objc_msgSend") else {
+            return false
+        }
+        typealias MsgSendObjInt = @convention(c) (AnyObject, Selector, Int32) -> AnyObject?
+        typealias MsgSendVoidInt = @convention(c) (AnyObject, Selector, Int32) -> Void
+        typealias MsgSendObj = @convention(c) (AnyObject, Selector) -> AnyObject?
+        let msgObjInt = unsafeBitCast(msgSendRaw, to: MsgSendObjInt.self)
+        let msgVoidInt = unsafeBitCast(msgSendRaw, to: MsgSendVoidInt.self)
+        let msgObj = unsafeBitCast(msgSendRaw, to: MsgSendObj.self)
+
+        let selWithID = NSSelectorFromString("displayWithID:")
+        var mp: AnyObject?
+        if mgr.responds(to: selWithID) {
+            mp = msgObjInt(mgr, selWithID, Int32(display))
+        }
+        if mp == nil, mgr.responds(to: NSSelectorFromString("mainDisplay")) {
+            mp = msgObj(mgr, NSSelectorFromString("mainDisplay"))
+        }
+        guard let displayObj = mp else { return false }
+        let selSet = NSSelectorFromString("setOrientation:")
+        guard displayObj.responds(to: selSet) else { return false }
+        msgVoidInt(displayObj, selSet, Int32(deg))
+        return true
+    }
+
     @discardableResult
     static func setRotation(_ degrees: Int) -> Bool {
         let target = ((degrees % 360) + 360) % 360
         guard target == 0 || target == 90 || target == 180 || target == 270 else { return false }
         if currentRotation() == target { return true }
-        ensureLoaded()
 
-        guard let mpClass = NSClassFromString("MPDisplay") as? NSObject.Type else { return false }
-        let allocSel = NSSelectorFromString("alloc")
-        let initSel = NSSelectorFromString("initWithCGSDisplayID:")
-        let setSel = NSSelectorFromString("setOrientation:")
-        guard mpClass.instancesRespond(to: initSel), mpClass.instancesRespond(to: setSel) else { return false }
-        guard let metaClass = object_getClass(mpClass) else { return false }
-        guard let allocImp = class_getMethodImplementation(metaClass, allocSel),
-              let initImp = class_getMethodImplementation(mpClass, initSel),
-              let setImp = class_getMethodImplementation(mpClass, setSel) else {
-            return false
+        let display = builtinDisplayID()
+        let curMode = CGDisplayCopyDisplayMode(display)
+        let prevW = curMode.map { $0.width } ?? Int(CGDisplayBounds(display).width)
+        let prevH = curMode.map { $0.height } ?? Int(CGDisplayBounds(display).height)
+
+        var usedMonitorPanel = false
+        var ok = applySkyLight(display: display, deg: target)
+        if !ok {
+            usedMonitorPanel = true
+            ok = applyMonitorPanel(display: display, deg: target)
         }
+        guard ok else { return false }
 
-        typealias AllocFn = @convention(c) (AnyClass, Selector) -> Unmanaged<AnyObject>?
-        typealias InitFn = @convention(c) (AnyObject, Selector, UInt32) -> Unmanaged<AnyObject>?
-        typealias SetOrientFn = @convention(c) (AnyObject, Selector, Int) -> Void
-
-        let allocFn = unsafeBitCast(allocImp, to: AllocFn.self)
-        let initFn = unsafeBitCast(initImp, to: InitFn.self)
-        let setFn = unsafeBitCast(setImp, to: SetOrientFn.self)
-
-        guard let rawAlloc = allocFn(mpClass, allocSel) else { return false }
-        let allocated = rawAlloc.takeUnretainedValue()
-        let displayID = CGMainDisplayID()
-        guard let rawInited = initFn(allocated, initSel, displayID) else { return false }
-        let mpDisplay = rawInited.takeRetainedValue()
-        setFn(mpDisplay, setSel, target)
+        usleep(150_000)
+        let modeAfter = CGDisplayCopyDisplayMode(display)
+        let pixelChanged = modeAfter.map { m in
+            m.pixelWidth != (curMode?.pixelWidth ?? m.pixelWidth) ||
+            m.pixelHeight != (curMode?.pixelHeight ?? m.pixelHeight)
+        } ?? false
+        if usedMonitorPanel || pixelChanged {
+            preserveHiDPISize(display: display, prevW: prevW, prevH: prevH, targetDeg: target)
+        }
         return true
     }
 }
@@ -874,12 +1264,13 @@ private enum SystemInspector {
     }
 
     static func isPhysicalKeyboardAttached() -> Bool {
-        // 1. Xiaomi magnetic pogo-pin keyboard cover
+        // 1. Xiaomi magnetic pogo-pin keyboard cover (stays in IORegistry when detached; check ShengCoverAttached).
         if let coverMatch = IOServiceMatching("ShengKeyboardCover") {
             let cover = IOServiceGetMatchingService(kIOMainPortDefault, coverMatch)
             if cover != 0 {
+                let attached = (ioProperty(cover, "ShengCoverAttached") as? NSNumber)?.boolValue ?? false
                 IOObjectRelease(cover)
-                return true
+                if attached { return true }
             }
         }
 
@@ -898,6 +1289,10 @@ private enum SystemInspector {
 
             if IOObjectConformsTo(service, "NativeHidInput") != 0 { continue }
             if IOObjectConformsTo(service, "ShengTrackpadCover") != 0 { continue }
+            if IOObjectConformsTo(service, "ShengKeyboardCover") != 0 { continue }
+            if IOObjectConformsTo(service, "ShengVkbdDevice") != 0 { continue }
+            if (ioProperty(service, "ShengVkbdKbd") as? NSNumber)?.boolValue == true { continue }
+            if (ioProperty(service, "ShengVkbdCtrl") as? NSNumber)?.boolValue == true { continue }
 
             guard isKeyboardUsageDevice(service) else { continue }
 
@@ -905,11 +1300,15 @@ private enum SystemInspector {
             if transport.contains("virtual") || transport.contains("fifo") { continue }
 
             let vendorID = (ioProperty(service, "VendorID") as? NSNumber)?.intValue ?? 0
+            let productID = (ioProperty(service, "ProductID") as? NSNumber)?.intValue ?? 0
             if vendorID == 0x2717 { continue } // Xiaomi Focus Pen BLE HID
+            if vendorID == 0x0627 && productID == 0x0001 { continue } // ShengVkbdDevice virtual keyboard
+            if vendorID == 0x27c6 && productID == 0x9969 { continue } // ShengVkbdDevice control HID
 
             let product = (ioProperty(service, "Product") as? String ?? "").lowercased()
             if product.contains("focus pen") || product.contains("stylus") ||
                product.contains("m80p") || product.contains("touchkeyboard") ||
+               product.contains("sheng virtual") || product.contains("sheng keyboard") ||
                product.contains("virtual") || product.contains("karabiner") {
                 continue
             }
@@ -1354,6 +1753,7 @@ final class TouchKeyboardController: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        VkbdHidClient.shared.releaseAll()
         stopOrientTimer()
         HardwareOrientationSensor.setStreamEnabled(false)
     }
@@ -1851,6 +2251,7 @@ final class TouchKeyboardController: NSObject, NSApplicationDelegate {
             guard let self = self, !self.displayAsleep else { return }
             let tag = event.cgEvent?.getIntegerValueField(.eventSourceUserData) ?? 0
             if tag == KeySynthesizer.syntheticMagic { return }
+            if (ProcessInfo.processInfo.systemUptime - KeySynthesizer.lastInjectedUptime) < 0.45 { return }
             if self.hideWhenPhysicalKeyboardAttached {
                 self.manualShowOverride = false
                 self.manualDismissed = true
@@ -2011,14 +2412,17 @@ final class TouchKeyboardController: NSObject, NSApplicationDelegate {
 
         let rotShort = (rot == 90 || rot == 270) ? "Portrait \(rot)°" : "Landscape \(rot)°"
         let lockTag = (rotationLocked || !autoRotateEnabled) ? "Locked" : "Auto"
+        let vkbdReady = VkbdHidClient.shared.isAvailable
         if !trusted {
-            statusInfoItem.title = "Grant Accessibility Permission · \(rotShort) (\(lockTag))"
+            let prefix = vkbdReady ? "Kernel HID Ready (Grant Accessibility for Auto-Popup)" : "Grant Accessibility Permission"
+            statusInfoItem.title = "\(prefix) · \(rotShort) (\(lockTag))"
         } else if !autoPopupEnabled {
             statusInfoItem.title = "Auto-Popup Off · \(rotShort) (\(lockTag))"
         } else if hideWhenPhysicalKeyboardAttached && physicalAttached {
             statusInfoItem.title = "Paused (Physical Keyboard) · \(rotShort) (\(lockTag))"
         } else {
-            statusInfoItem.title = "Auto-Popup Active · \(rotShort) (\(lockTag))"
+            let prefix = vkbdReady ? "Kernel HID + Auto-Popup Active" : "Auto-Popup Active"
+            statusInfoItem.title = "\(prefix) · \(rotShort) (\(lockTag))"
         }
     }
 

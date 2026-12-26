@@ -19,8 +19,18 @@ static void cameraWorker(void *, wait_result_t)
 {
     /* Wait for QcomDwc3 / IOUSBHostFamily initial load to settle before attaching virtual UVC. */
     IOSleep(4500);
-    if (qcom_camera_probe() == 0 && &sheng_uvc_start) {
+    int rc = -1;
+    for (unsigned attempt = 1; attempt <= 3; ++attempt) {
+        rc = qcom_camera_probe();
+        if (rc == 0) break;
+        IOLog("[camera] probe attempt %u/3 failed rc=%d; retrying\n", attempt, rc);
+        IOSleep(3000);
+    }
+    if (rc == 0 && &sheng_uvc_start) {
+        IOLog("[camera] probe ok; starting virtual UVC\n");
         sheng_uvc_start();
+    } else {
+        IOLog("[camera] unavailable after probe rc=%d uvc=%d\n", rc, &sheng_uvc_start ? 1 : 0);
     }
     thread_terminate(current_thread());
 }

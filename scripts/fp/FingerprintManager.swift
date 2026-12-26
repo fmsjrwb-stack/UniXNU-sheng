@@ -23,15 +23,15 @@ guard geteuid()==0, args.count>=5 else { fail("Administrator authorization requi
 let action = args.removeFirst()
 func value(_ key:String) -> String? { guard let i=args.firstIndex(of:key),i+1<args.count else{return nil};return args[i+1] }
 guard let uidText=value("--uid"),let uid=UInt32(uidText),let request=value("--request"),UUID(uuidString:request) != nil else { fail("Invalid request") }
-let actions=["list","enroll","delete","rename","enable","disable"]
+let actions=["list","enroll","delete","rename","enable","disable","enable-lockscreen","disable-lockscreen"]
 guard actions.contains(action) else { fail("Invalid action") }
 do {
     try secure(db.appendingPathComponent("owner_uid").path)
     let owner=try String(contentsOf:db.appendingPathComponent("owner_uid"),encoding:.utf8).trimmingCharacters(in:.whitespacesAndNewlines)
     guard owner==uidText,uid>0 else {fail("This fingerprint database belongs to another account")}
-    // Serialize names, enrollment and enable. Disable remains available while busy.
+    // Serialize names, enrollment and enable. Disable actions remain available while busy.
     var operationLock: Int32 = -1
-    if action != "disable" {
+    if action != "disable" && action != "disable-lockscreen" {
         operationLock = open("/var/run/sheng-fp-manager.lock", O_CREAT|O_RDWR|O_NOFOLLOW|O_CLOEXEC, 0o600)
         var metadata = stat()
         guard operationLock >= 0, fstat(operationLock, &metadata) == 0,
@@ -43,6 +43,21 @@ do {
     let progress=URL(fileURLWithPath:"/var/run/sheng-fp-ui-\(uid).json")
     func update(_ text:String,_ amount:Double=0) throws {try save(progress,json(["request":request,"text":text,"progress":amount,"updated":ProcessInfo.processInfo.systemUptime]),0o644)}
     let cli="/Library/PrivilegedHelperTools/org.unixnu.sheng-fingerprint/sheng-fp-cli"
+    let policyCli="/Library/PrivilegedHelperTools/org.unixnu.sheng-fingerprint/sheng-fp-login-policy"
+    func runPolicy(_ flag:String) throws {
+        try secure(policyCli)
+        let process=Process(),pipe=Pipe()
+        process.executableURL=URL(fileURLWithPath:policyCli)
+        process.arguments=[flag]
+        process.standardOutput=pipe;process.standardError=pipe
+        try process.run()
+        let out=pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus==0 else {
+            let detail=String(decoding:out,as:UTF8.self).trimmingCharacters(in:.whitespacesAndNewlines)
+            fail(detail.isEmpty ? "Failed to update Lock Screen policy" : detail)
+        }
+    }
     func run(_ arguments:[String]) throws -> String {
         try secure(cli); try update(arguments.first=="enroll" ? "Press and lift your finger repeatedly, adjusting angle" : "Working…")
         let process=Process(),pipe=Pipe();process.executableURL=URL(fileURLWithPath:cli);process.arguments=arguments;process.standardOutput=pipe;process.standardError=pipe
@@ -72,10 +87,23 @@ do {
     if ["delete","rename"].contains(action) {
         guard let text=value("--fid"),let number=UInt32(text),number>0 else {fail("Select a fingerprint")};fid=String(number)
     }
+    let disabled=db.appendingPathComponent("sudo_disabled")
+    let screensaverMarker=db.appendingPathComponent("screensaver_enabled")
+    let lockscreenDisabled=db.appendingPathComponent("lockscreen_disabled")
+    func isLockscreenEnabled() -> Bool {
+        fm.fileExists(atPath:screensaverMarker.path) && !fm.fileExists(atPath:lockscreenDisabled.path)
+    }
     if action=="disable" {
-        try save(db.appendingPathComponent("sudo_disabled"),Data("disabled\n".utf8))
+        try save(disabled,Data("disabled\n".utf8))
         try update("sudo fingerprint authentication disabled",1)
-        FileHandle.standardOutput.write(try json(["enabled":false]))
+        FileHandle.standardOutput.write(try json(["enabled":false,"lockscreen":isLockscreenEnabled()]))
+        exit(0)
+    }
+    if action=="disable-lockscreen" {
+        if fm.fileExists(atPath:screensaverMarker.path) { try fm.removeItem(at:screensaverMarker) }
+        try runPolicy("--disable")
+        try update("Lock Screen fingerprint unlock disabled",1)
+        FileHandle.standardOutput.write(try json(["enabled":!fm.fileExists(atPath:disabled.path),"lockscreen":false]))
         exit(0)
     }
     if action=="enroll" {_ = try run(["enroll"])}
@@ -87,9 +115,13 @@ do {
     let listing=try run(["list"])
     let re=try NSRegularExpression(pattern:"fid=([0-9]+)")
     let ids=re.matches(in:listing,range:NSRange(listing.startIndex...,in:listing)).compactMap {m -> String? in guard let r=Range(m.range(at:1),in:listing) else{return nil};return String(listing[r])}
-    let disabled=db.appendingPathComponent("sudo_disabled")
     if action=="enable" {guard !ids.isEmpty else {fail("Enroll at least one fingerprint first")};if fm.fileExists(atPath:disabled.path){try fm.removeItem(at:disabled)}}
-    if action=="disable" {try save(disabled,Data("disabled\n".utf8))}
-    let result:[String:Any]=["fingerprints":ids.enumerated().map{["id":$0.element,"name":names[$0.element] ?? "Fingerprint \($0.offset+1)"]},"enabled": !fm.fileExists(atPath:disabled.path)]
+    if action=="enable-lockscreen" {
+        guard !ids.isEmpty else {fail("Enroll at least one fingerprint first")}
+        if fm.fileExists(atPath:lockscreenDisabled.path) { try fm.removeItem(at:lockscreenDisabled) }
+        try save(screensaverMarker,Data("enabled\n".utf8),0o600)
+        try runPolicy("--enable")
+    }
+    let result:[String:Any]=["fingerprints":ids.enumerated().map{["id":$0.element,"name":names[$0.element] ?? "Fingerprint \($0.offset+1)"]},"enabled": !fm.fileExists(atPath:disabled.path),"lockscreen": isLockscreenEnabled()]
     try update("Done",1);FileHandle.standardOutput.write(try json(result))
 } catch {fail(error.localizedDescription)}

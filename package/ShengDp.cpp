@@ -1587,7 +1587,7 @@ void dpWorker(void *param, wait_result_t) {
         IOLockLock(st->lock);
         if (st->systemSleeping) {
             IOLockUnlock(st->lock);
-            IOSleep(100);
+            IOSleep(500);
             continue;
         }
         const bool wakePending = st->wakePending;
@@ -1606,7 +1606,7 @@ void dpWorker(void *param, wait_result_t) {
         IOLockLock(st->lock);
         if (st->systemSleeping) {
             IOLockUnlock(st->lock);
-            IOSleep(100);
+            IOSleep(500);
             continue;
         }
         const bool dirty = st->dirty;
@@ -1751,7 +1751,7 @@ void dpWorker(void *param, wait_result_t) {
                 notifyHotplugUnlocked(st, true);
             }
         }
-        IOSleep(100);
+        IOSleep(__atomic_load_n(&st->dpActiveFlag, __ATOMIC_ACQUIRE) ? 100u : 500u);
     }
 }
 

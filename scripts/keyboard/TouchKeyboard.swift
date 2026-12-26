@@ -5,8 +5,10 @@
 
 import AppKit
 import ApplicationServices
+import Darwin
 import Foundation
 import IOKit
+import ObjectiveC
 import QuartzCore
 
 // MARK: - Key Model
@@ -69,9 +71,14 @@ private final class TouchKeyboardPanel: NSPanel {
 private final class DragBarView: NSView {
     var onDragDelta: ((NSPoint) -> Void)?
     var onDoubleClick: (() -> Void)?
+    var onRotateTap: (() -> Void)?
     private var dragStartScreen: NSPoint?
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    private var rotateButtonRect: NSRect {
+        NSRect(x: bounds.width - 52, y: 1, width: 42, height: bounds.height - 2)
+    }
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
@@ -85,9 +92,26 @@ private final class DragBarView: NSView {
         )
         NSColor.labelColor.withAlphaComponent(0.28).setFill()
         NSBezierPath(roundedRect: rect, xRadius: pillH * 0.5, yRadius: pillH * 0.5).fill()
+
+        let btnRect = rotateButtonRect
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 12, weight: .semibold),
+            .foregroundColor: NSColor.labelColor.withAlphaComponent(0.65),
+        ]
+        let label = "⟳" as NSString
+        let size = label.size(withAttributes: attrs)
+        label.draw(
+            at: NSPoint(x: btnRect.midX - size.width * 0.5, y: btnRect.midY - size.height * 0.5 - 0.5),
+            withAttributes: attrs
+        )
     }
 
     override func mouseDown(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        if rotateButtonRect.contains(pt) {
+            onRotateTap?()
+            return
+        }
         if event.clickCount == 2 {
             onDoubleClick?()
             return
@@ -104,6 +128,147 @@ private final class DragBarView: NSView {
 
     override func mouseUp(with event: NSEvent) {
         dragStartScreen = nil
+    }
+}
+
+// MARK: - Gboard / SwiftKey Style Writing Tools Ribbon
+
+private enum ToolPillAction: Sendable {
+    case writingTools
+    case proofread
+    case rewrite
+    case friendly
+    case professional
+    case concise
+    case caseCycle
+    case selectAll
+    case paste
+    case undo
+}
+
+private struct ToolPillSpec: Sendable {
+    let title: String
+    let action: ToolPillAction
+    let accent: Bool
+    let weight: CGFloat
+}
+
+private final class ToolPillButtonView: NSView {
+    let spec: ToolPillSpec
+    var onTap: ((ToolPillAction) -> Void)?
+    private var pressed: Bool = false
+
+    init(spec: ToolPillSpec) {
+        self.spec = spec
+        super.init(frame: .zero)
+        wantsLayer = true
+    }
+
+    required init?(coder: NSCoder) { nil }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let bg: NSColor
+        let fg: NSColor
+        if spec.accent {
+            bg = pressed
+                ? NSColor.controlAccentColor.blended(withFraction: 0.25, of: .black) ?? NSColor.controlAccentColor
+                : NSColor.controlAccentColor.withAlphaComponent(0.92)
+            fg = .white
+        } else if pressed {
+            bg = dark ? NSColor(white: 0.44, alpha: 0.96) : NSColor(white: 0.78, alpha: 0.96)
+            fg = dark ? .white : .black
+        } else {
+            bg = dark ? NSColor(white: 0.24, alpha: 0.92) : NSColor(white: 0.92, alpha: 0.96)
+            fg = dark ? NSColor(white: 0.94, alpha: 1.0) : NSColor(white: 0.12, alpha: 1.0)
+        }
+
+        let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
+        let path = NSBezierPath(roundedRect: rect, xRadius: rect.height * 0.5, yRadius: rect.height * 0.5)
+        bg.setFill()
+        path.fill()
+        NSColor.labelColor.withAlphaComponent(dark ? 0.16 : 0.10).setStroke()
+        path.lineWidth = 0.6
+        path.stroke()
+
+        let fontSize: CGFloat = bounds.width < 52 ? 11.0 : 11.8
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: fontSize, weight: spec.accent ? .semibold : .medium),
+            .foregroundColor: fg,
+        ]
+        let text = spec.title as NSString
+        let sz = text.size(withAttributes: attrs)
+        text.draw(at: NSPoint(x: (bounds.width - sz.width) * 0.5, y: (bounds.height - sz.height) * 0.5 - 0.5), withAttributes: attrs)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        pressed = true
+        needsDisplay = true
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let wasPressed = pressed
+        pressed = false
+        needsDisplay = true
+        if wasPressed {
+            let pt = convert(event.locationInWindow, from: nil)
+            if bounds.insetBy(dx: -4, dy: -4).contains(pt) {
+                onTap?(spec.action)
+            }
+        }
+    }
+}
+
+private final class WritingToolsBarView: NSView {
+    var onAction: ((ToolPillAction) -> Void)?
+    private var pillButtons: [ToolPillButtonView] = []
+
+    private static let specs: [ToolPillSpec] = [
+        ToolPillSpec(title: "✨ Writing Tools", action: .writingTools, accent: true, weight: 1.85),
+        ToolPillSpec(title: "Proofread", action: .proofread, accent: false, weight: 1.25),
+        ToolPillSpec(title: "Rewrite", action: .rewrite, accent: false, weight: 1.1),
+        ToolPillSpec(title: "Friendly", action: .friendly, accent: false, weight: 1.1),
+        ToolPillSpec(title: "Pro", action: .professional, accent: false, weight: 0.78),
+        ToolPillSpec(title: "Concise", action: .concise, accent: false, weight: 1.05),
+        ToolPillSpec(title: "Aa", action: .caseCycle, accent: false, weight: 0.68),
+        ToolPillSpec(title: "All", action: .selectAll, accent: false, weight: 0.68),
+        ToolPillSpec(title: "Paste", action: .paste, accent: false, weight: 0.85),
+        ToolPillSpec(title: "↩︎", action: .undo, accent: false, weight: 0.66),
+    ]
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        for spec in Self.specs {
+            let btn = ToolPillButtonView(spec: spec)
+            btn.onTap = { [weak self] act in self?.onAction?(act) }
+            addSubview(btn)
+            pillButtons.append(btn)
+        }
+        layoutPills()
+    }
+
+    required init?(coder: NSCoder) { nil }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func layout() {
+        super.layout()
+        layoutPills()
+    }
+
+    func layoutPills() {
+        guard !pillButtons.isEmpty else { return }
+        let gap: CGFloat = 5.0
+        let totalWeight = pillButtons.reduce(CGFloat(0)) { $0 + $1.spec.weight }
+        let usableW = max(100, bounds.width - gap * CGFloat(pillButtons.count - 1))
+        let h = max(20, bounds.height - 2)
+        var x: CGFloat = 0
+        for btn in pillButtons {
+            let w = usableW * (btn.spec.weight / totalWeight)
+            btn.frame = NSRect(x: x, y: 1, width: w, height: h)
+            x += w + gap
+        }
     }
 }
 
@@ -459,6 +624,8 @@ private enum KeyboardLayouts {
 // MARK: - Key Synthesis
 
 private enum KeySynthesizer {
+    static let syntheticMagic: Int64 = 0x544B4231 // "TKB1"
+
     static func sendKeyCode(_ code: CGKeyCode, flags: CGEventFlags = []) {
         let source = CGEventSource(stateID: .hidSystemState)
         guard let down = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: true),
@@ -467,6 +634,8 @@ private enum KeySynthesizer {
         }
         down.flags = flags
         up.flags = flags
+        down.setIntegerValueField(.eventSourceUserData, value: syntheticMagic)
+        up.setIntegerValueField(.eventSourceUserData, value: syntheticMagic)
         down.post(tap: .cghidEventTap)
         up.post(tap: .cghidEventTap)
     }
@@ -484,6 +653,8 @@ private enum KeySynthesizer {
               let up = CGEvent(keyboardEventSource: source, virtualKey: vk, keyDown: false) else {
             return
         }
+        down.setIntegerValueField(.eventSourceUserData, value: syntheticMagic)
+        up.setIntegerValueField(.eventSourceUserData, value: syntheticMagic)
         down.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: utf16)
         up.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: utf16)
         down.post(tap: .cghidEventTap)
@@ -491,7 +662,75 @@ private enum KeySynthesizer {
     }
 }
 
-// MARK: - Accessibility & Cover Inspection
+// MARK: - Tablet Display Rotation (MonitorPanel.framework)
+
+private enum DisplayRotator {
+    private static var loadedFramework = false
+
+    private static func ensureLoaded() {
+        if loadedFramework { return }
+        loadedFramework = true
+        _ = dlopen("/System/Library/PrivateFrameworks/MonitorPanel.framework/MonitorPanel", RTLD_LAZY)
+    }
+
+    static func currentRotation() -> Int {
+        let raw = Int(CGDisplayRotation(CGMainDisplayID()).rounded())
+        let normalized = ((raw % 360) + 360) % 360
+        switch normalized {
+        case 45..<135: return 90
+        case 135..<225: return 180
+        case 225..<315: return 270
+        default: return 0
+        }
+    }
+
+    static func label(for degrees: Int) -> String {
+        switch degrees {
+        case 90: return "Portrait (90°)"
+        case 180: return "Landscape Flipped (180°)"
+        case 270: return "Portrait Flipped (270°)"
+        default: return "Landscape (0°)"
+        }
+    }
+
+    @discardableResult
+    static func setRotation(_ degrees: Int) -> Bool {
+        let target = ((degrees % 360) + 360) % 360
+        guard target == 0 || target == 90 || target == 180 || target == 270 else { return false }
+        if currentRotation() == target { return true }
+        ensureLoaded()
+
+        guard let mpClass = NSClassFromString("MPDisplay") as? NSObject.Type else { return false }
+        let allocSel = NSSelectorFromString("alloc")
+        let initSel = NSSelectorFromString("initWithCGSDisplayID:")
+        let setSel = NSSelectorFromString("setOrientation:")
+        guard mpClass.instancesRespond(to: initSel), mpClass.instancesRespond(to: setSel) else { return false }
+        guard let metaClass = object_getClass(mpClass) else { return false }
+        guard let allocImp = class_getMethodImplementation(metaClass, allocSel),
+              let initImp = class_getMethodImplementation(mpClass, initSel),
+              let setImp = class_getMethodImplementation(mpClass, setSel) else {
+            return false
+        }
+
+        typealias AllocFn = @convention(c) (AnyClass, Selector) -> Unmanaged<AnyObject>?
+        typealias InitFn = @convention(c) (AnyObject, Selector, UInt32) -> Unmanaged<AnyObject>?
+        typealias SetOrientFn = @convention(c) (AnyObject, Selector, Int) -> Void
+
+        let allocFn = unsafeBitCast(allocImp, to: AllocFn.self)
+        let initFn = unsafeBitCast(initImp, to: InitFn.self)
+        let setFn = unsafeBitCast(setImp, to: SetOrientFn.self)
+
+        guard let rawAlloc = allocFn(mpClass, allocSel) else { return false }
+        let allocated = rawAlloc.takeUnretainedValue()
+        let displayID = CGMainDisplayID()
+        guard let rawInited = initFn(allocated, initSel, displayID) else { return false }
+        let mpDisplay = rawInited.takeRetainedValue()
+        setFn(mpDisplay, setSel, target)
+        return true
+    }
+}
+
+// MARK: - Accessibility & Physical Keyboard Inspection
 
 private enum SystemInspector {
     private static let editableRoles: Set<String> = [
@@ -509,11 +748,69 @@ private enum SystemInspector {
         return AXIsProcessTrusted()
     }
 
-    static func isPhysicalKeyboardCoverAttached() -> Bool {
-        guard let matching = IOServiceMatching("ShengKeyboardCover") else { return false }
-        let service = IOServiceGetMatchingService(kIOMainPortDefault, matching)
-        if service != 0 {
-            IOObjectRelease(service)
+    private static func ioProperty(_ service: io_registry_entry_t, _ key: String) -> Any? {
+        IORegistryEntryCreateCFProperty(service, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
+    }
+
+    private static func isKeyboardUsageDevice(_ service: io_registry_entry_t) -> Bool {
+        if let page = ioProperty(service, "PrimaryUsagePage") as? NSNumber,
+           let usage = ioProperty(service, "PrimaryUsage") as? NSNumber,
+           page.intValue == 1 && usage.intValue == 6 {
+            return true
+        }
+        if let pairs = ioProperty(service, "DeviceUsagePairs") as? [[String: Any]] {
+            for pair in pairs {
+                let page = (pair["DeviceUsagePage"] as? NSNumber)?.intValue ?? 0
+                let usage = (pair["DeviceUsage"] as? NSNumber)?.intValue ?? 0
+                if page == 1 && usage == 6 {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    static func isPhysicalKeyboardAttached() -> Bool {
+        // 1. Xiaomi magnetic pogo-pin keyboard cover
+        if let coverMatch = IOServiceMatching("ShengKeyboardCover") {
+            let cover = IOServiceGetMatchingService(kIOMainPortDefault, coverMatch)
+            if cover != 0 {
+                IOObjectRelease(cover)
+                return true
+            }
+        }
+
+        // 2. Any physical USB or Bluetooth HID keyboard (GenericDesktop / Keyboard = 0x01 / 0x06)
+        guard let hidMatch = IOServiceMatching("IOHIDDevice") else { return false }
+        var iterator: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, hidMatch, &iterator) == KERN_SUCCESS else {
+            return false
+        }
+        defer { IOObjectRelease(iterator) }
+
+        while true {
+            let service = IOIteratorNext(iterator)
+            if service == 0 { break }
+            defer { IOObjectRelease(service) }
+
+            if IOObjectConformsTo(service, "NativeHidInput") != 0 { continue }
+            if IOObjectConformsTo(service, "ShengTrackpadCover") != 0 { continue }
+
+            guard isKeyboardUsageDevice(service) else { continue }
+
+            let transport = (ioProperty(service, "Transport") as? String ?? "").lowercased()
+            if transport.contains("virtual") || transport.contains("fifo") { continue }
+
+            let vendorID = (ioProperty(service, "VendorID") as? NSNumber)?.intValue ?? 0
+            if vendorID == 0x2717 { continue } // Xiaomi Focus Pen BLE HID
+
+            let product = (ioProperty(service, "Product") as? String ?? "").lowercased()
+            if product.contains("focus pen") || product.contains("stylus") ||
+               product.contains("m80p") || product.contains("touchkeyboard") ||
+               product.contains("virtual") || product.contains("karabiner") {
+                continue
+            }
+
             return true
         }
         return false
@@ -568,22 +865,302 @@ private enum SystemInspector {
     }
 }
 
+// MARK: - Writing Tools Engine (macOS Native Writing Tools + Offline Fallback)
+
+private enum WritingToolsEngine {
+    private static func copyAttr(_ el: AXUIElement, _ name: String) -> CFTypeRef? {
+        var val: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, name as CFString, &val) == .success else { return nil }
+        return val
+    }
+
+    private static func childElements(_ el: AXUIElement) -> [AXUIElement] {
+        guard let arr = copyAttr(el, "AXChildren") as? [Any] else { return [] }
+        return arr.compactMap { item in
+            let ref = item as CFTypeRef
+            guard CFGetTypeID(ref) == AXUIElementGetTypeID() else { return nil }
+            return (ref as! AXUIElement)
+        }
+    }
+
+    private static func titleOf(_ el: AXUIElement) -> String {
+        (copyAttr(el, "AXTitle") as? String) ?? ""
+    }
+
+    private static func findMenuItem(_ root: AXUIElement, matching keywords: [String], depth: Int = 0) -> AXUIElement? {
+        if depth > 5 { return nil }
+        for child in childElements(root) {
+            let t = titleOf(child).lowercased()
+            if !t.isEmpty && keywords.contains(where: { t.contains($0) }) {
+                return child
+            }
+            if let hit = findMenuItem(child, matching: keywords, depth: depth + 1) {
+                return hit
+            }
+        }
+        return nil
+    }
+
+    @discardableResult
+    static func triggerNativeMenu(subKeywords: [String]) -> Bool {
+        guard AXIsProcessTrusted(),
+              let front = NSWorkspace.shared.frontmostApplication else { return false }
+        let appEl = AXUIElementCreateApplication(front.processIdentifier)
+        guard let rawBar = copyAttr(appEl, "AXMenuBar"),
+              CFGetTypeID(rawBar) == AXUIElementGetTypeID() else { return false }
+        let menuBar = rawBar as! AXUIElement
+
+        guard let wtItem = findMenuItem(menuBar, matching: ["writing tools"]) else {
+            return false
+        }
+        if subKeywords.isEmpty {
+            if let showItem = findMenuItem(wtItem, matching: ["show writing tools"]) {
+                return AXUIElementPerformAction(showItem, "AXPress" as CFString) == .success
+            }
+            return AXUIElementPerformAction(wtItem, "AXPress" as CFString) == .success
+        }
+        if let subItem = findMenuItem(wtItem, matching: subKeywords) {
+            return AXUIElementPerformAction(subItem, "AXPress" as CFString) == .success
+        }
+        if let showItem = findMenuItem(wtItem, matching: ["show writing tools"]) {
+            return AXUIElementPerformAction(showItem, "AXPress" as CFString) == .success
+        }
+        return false
+    }
+
+    private static func replaceWord(_ text: String, _ pattern: String, _ replacement: String) -> String {
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return text }
+        let range = NSRange(text.startIndex..., in: text)
+        return regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: replacement)
+    }
+
+    static func proofreadLocally(_ input: String) -> String {
+        var s = input.trimmingCharacters(in: .whitespaces)
+        if s.isEmpty { return input }
+        // Collapse repeated horizontal spaces while keeping line breaks intact.
+        while s.contains("  ") {
+            s = s.replacingOccurrences(of: "  ", with: " ")
+        }
+        for punct in [".", ",", "!", "?", ";", ":"] {
+            s = s.replacingOccurrences(of: " " + punct, with: punct)
+        }
+        let fixes: [(String, String)] = [
+            ("\\bi\\b", "I"),
+            ("\\bim\\b", "I'm"),
+            ("\\bive\\b", "I've"),
+            ("\\bill\\b", "I'll"),
+            ("\\bdont\\b", "don't"),
+            ("\\bcant\\b", "can't"),
+            ("\\bwont\\b", "won't"),
+            ("\\bdidnt\\b", "didn't"),
+            ("\\bisnt\\b", "isn't"),
+            ("\\barent\\b", "aren't"),
+            ("\\bwasnt\\b", "wasn't"),
+            ("\\bwerent\\b", "weren't"),
+            ("\\bhasnt\\b", "hasn't"),
+            ("\\bhavent\\b", "haven't"),
+            ("\\bshouldnt\\b", "shouldn't"),
+            ("\\bwouldnt\\b", "wouldn't"),
+            ("\\bcouldnt\\b", "couldn't"),
+            ("\\bthats\\b", "that's"),
+            ("\\bwhats\\b", "what's"),
+            ("\\byoure\\b", "you're"),
+            ("\\btheyre\\b", "they're"),
+            ("\\bweve\\b", "we've"),
+            ("\\btheres\\b", "there's"),
+            ("\\bheres\\b", "here's"),
+            ("\\blets\\b", "let's"),
+            ("\\bteh\\b", "the"),
+            ("\\brecieve\\b", "receive"),
+            ("\\bseperate\\b", "separate"),
+            ("\\boccured\\b", "occurred"),
+            ("\\bdefinately\\b", "definitely"),
+        ]
+        for (pat, rep) in fixes {
+            s = replaceWord(s, pat, rep)
+        }
+        // Sentence-start capitalization
+        var out = ""
+        var capitalizeNext = true
+        for ch in s {
+            if capitalizeNext && ch.isLetter {
+                out.append(contentsOf: String(ch).uppercased())
+                capitalizeNext = false
+            } else {
+                out.append(ch)
+                if ch == "." || ch == "!" || ch == "?" || ch == "\n" {
+                    capitalizeNext = true
+                } else if !ch.isWhitespace {
+                    capitalizeNext = false
+                }
+            }
+        }
+        return out
+    }
+
+    static func transformLocally(_ input: String, mode: ToolPillAction) -> String {
+        switch mode {
+        case .proofread, .rewrite, .writingTools:
+            return proofreadLocally(input)
+        case .professional:
+            var s = input
+            let formal: [(String, String)] = [
+                ("\\bu\\b", "you"),
+                ("\\bur\\b", "your"),
+                ("\\bpls\\b", "please"),
+                ("\\bplz\\b", "please"),
+                ("\\bthx\\b", "thank you"),
+                ("\\bty\\b", "thank you"),
+                ("\\bbtw\\b", "by the way"),
+                ("\\basap\\b", "as soon as possible"),
+                ("\\bfyi\\b", "for your information"),
+                ("\\bidk\\b", "I am not sure"),
+                ("\\bwanna\\b", "want to"),
+                ("\\bgonna\\b", "going to"),
+                ("\\bgotta\\b", "need to"),
+                ("\\bkinda\\b", "somewhat"),
+            ]
+            for (pat, rep) in formal { s = replaceWord(s, pat, rep) }
+            return proofreadLocally(s)
+        case .concise:
+            var s = input
+            let trims: [(String, String)] = [
+                ("\\bin order to\\b", "to"),
+                ("\\bdue to the fact that\\b", "because"),
+                ("\\bat this point in time\\b", "now"),
+                ("\\bfor the purpose of\\b", "for"),
+                ("\\bactually\\s+", ""),
+                ("\\bbasically\\s+", ""),
+                ("\\bliterally\\s+", ""),
+                ("\\bvery\\s+", ""),
+            ]
+            for (pat, rep) in trims { s = replaceWord(s, pat, rep) }
+            return proofreadLocally(s)
+        case .friendly:
+            var s = proofreadLocally(input)
+            if let last = s.last, last.isLetter || last.isNumber {
+                s.append("!")
+            }
+            return s
+        case .caseCycle:
+            let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return input }
+            if input == input.lowercased() {
+                return proofreadLocally(input)
+            } else if input == input.uppercased() {
+                return input.lowercased()
+            } else if input == input.localizedCapitalized {
+                return input.uppercased()
+            } else {
+                return input.localizedCapitalized
+            }
+        default:
+            return input
+        }
+    }
+
+    static func runLocalClipboardTransform(mode: ToolPillAction) {
+        let pb = NSPasteboard.general
+        let savedText = pb.string(forType: .string)
+        let beforeCount = pb.changeCount
+
+        // First copy current selection (Cmd+C).
+        KeySynthesizer.sendKeyCode(0x08, flags: [.maskCommand])
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+            let applyAndRestore: (String) -> Void = { original in
+                let updated = transformLocally(original, mode: mode)
+                if updated != original {
+                    pb.clearContents()
+                    pb.setString(updated, forType: .string)
+                    KeySynthesizer.sendKeyCode(0x09, flags: [.maskCommand]) // Cmd+V
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
+                    if let saved = savedText {
+                        pb.clearContents()
+                        pb.setString(saved, forType: .string)
+                    }
+                }
+            }
+
+            if pb.changeCount != beforeCount, let grabbed = pb.string(forType: .string), !grabbed.isEmpty {
+                applyAndRestore(grabbed)
+                return
+            }
+
+            // Nothing selected yet: select all in the active text field (Cmd+A), then copy (Cmd+C).
+            let count2 = pb.changeCount
+            KeySynthesizer.sendKeyCode(0x00, flags: [.maskCommand])
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+                KeySynthesizer.sendKeyCode(0x08, flags: [.maskCommand])
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                    if pb.changeCount != count2, let grabbed = pb.string(forType: .string), !grabbed.isEmpty {
+                        applyAndRestore(grabbed)
+                    } else if let saved = savedText {
+                        pb.clearContents()
+                        pb.setString(saved, forType: .string)
+                    }
+                }
+            }
+        }
+    }
+
+    static func perform(_ action: ToolPillAction) {
+        switch action {
+        case .selectAll:
+            KeySynthesizer.sendKeyCode(0x00, flags: [.maskCommand]) // Cmd+A
+        case .paste:
+            KeySynthesizer.sendKeyCode(0x09, flags: [.maskCommand]) // Cmd+V
+        case .undo:
+            KeySynthesizer.sendKeyCode(0x06, flags: [.maskCommand]) // Cmd+Z
+        case .caseCycle:
+            runLocalClipboardTransform(mode: .caseCycle)
+        case .writingTools:
+            if !triggerNativeMenu(subKeywords: []) {
+                runLocalClipboardTransform(mode: .proofread)
+            }
+        case .proofread:
+            if !triggerNativeMenu(subKeywords: ["proofread"]) {
+                runLocalClipboardTransform(mode: .proofread)
+            }
+        case .rewrite:
+            if !triggerNativeMenu(subKeywords: ["rewrite"]) {
+                runLocalClipboardTransform(mode: .rewrite)
+            }
+        case .friendly:
+            if !triggerNativeMenu(subKeywords: ["friendly"]) {
+                runLocalClipboardTransform(mode: .friendly)
+            }
+        case .professional:
+            if !triggerNativeMenu(subKeywords: ["professional"]) {
+                runLocalClipboardTransform(mode: .professional)
+            }
+        case .concise:
+            if !triggerNativeMenu(subKeywords: ["concise"]) {
+                runLocalClipboardTransform(mode: .concise)
+            }
+        }
+    }
+}
+
 // MARK: - Main Application Controller
 
 final class TouchKeyboardController: NSObject, NSApplicationDelegate {
     private enum PrefKeys {
         static let autoPopup = "AutoPopupEnabled"
-        static let hideWithCover = "HideWhenCoverAttached"
+        static let hideWithPhysicalKeyboard = "HideWhenPhysicalKeyboardAttached"
     }
 
     private var statusItem: NSStatusItem!
     private var statusInfoItem: NSMenuItem!
     private var togglePanelItem: NSMenuItem!
     private var autoPopupItem: NSMenuItem!
-    private var hideWithCoverItem: NSMenuItem!
+    private var hideWithPhysicalItem: NSMenuItem!
+    private var quickRotateItem: NSMenuItem!
+    private var rotationItems: [Int: NSMenuItem] = [:]
 
     private var panel: TouchKeyboardPanel!
     private var glassView: NSVisualEffectView!
+    private var toolsBar: WritingToolsBarView!
     private var rowsContainer: NSView!
     private var keyButtons: [KeyButtonView] = []
 
@@ -600,7 +1177,9 @@ final class TouchKeyboardController: NSObject, NSApplicationDelegate {
 
     private var pollTimer: Timer?
     private var globalMouseMonitor: Any?
+    private var globalKeyMonitor: Any?
     private var displayAsleep: Bool = false
+    private var savedRotationBeforeLock: Int = 0
 
     private var autoPopupEnabled: Bool {
         get {
@@ -612,9 +1191,14 @@ final class TouchKeyboardController: NSObject, NSApplicationDelegate {
         }
     }
 
-    private var hideWhenCoverAttached: Bool {
-        get { UserDefaults.standard.bool(forKey: PrefKeys.hideWithCover) }
-        set { UserDefaults.standard.set(newValue, forKey: PrefKeys.hideWithCover) }
+    private var hideWhenPhysicalKeyboardAttached: Bool {
+        get {
+            if UserDefaults.standard.object(forKey: PrefKeys.hideWithPhysicalKeyboard) == nil { return true }
+            return UserDefaults.standard.bool(forKey: PrefKeys.hideWithPhysicalKeyboard)
+        }
+        set {
+            UserDefaults.standard.set(newValue, forKey: PrefKeys.hideWithPhysicalKeyboard)
+        }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -624,7 +1208,8 @@ final class TouchKeyboardController: NSObject, NSApplicationDelegate {
 
         // Prompt once on first launch if Accessibility isn't granted yet so auto-popup works out of the box.
         let trusted = SystemInspector.isAccessibilityTrusted(prompt: true)
-        updateStatusMenu(trusted: trusted)
+        let physAttached = hideWhenPhysicalKeyboardAttached ? SystemInspector.isPhysicalKeyboardAttached() : false
+        updateStatusMenu(trusted: trusted, physicalAttached: physAttached)
         startPollTimer()
     }
 
@@ -647,7 +1232,7 @@ final class TouchKeyboardController: NSObject, NSApplicationDelegate {
         if let btn = statusItem.button {
             btn.image = NSImage(systemSymbolName: "keyboard", accessibilityDescription: "Touch Keyboard")
             if btn.image == nil { btn.title = "KB" }
-            btn.toolTip = "Touch Keyboard"
+            btn.toolTip = "Touch Keyboard & Screen Rotation"
         }
 
         let menu = NSMenu(title: "Touch Keyboard")
@@ -664,15 +1249,37 @@ final class TouchKeyboardController: NSObject, NSApplicationDelegate {
         autoPopupItem.target = self
         menu.addItem(autoPopupItem)
 
-        hideWithCoverItem = NSMenuItem(title: "Hide When Keyboard Cover Attached", action: #selector(toggleHideWithCover), keyEquivalent: "")
-        hideWithCoverItem.target = self
-        menu.addItem(hideWithCoverItem)
+        hideWithPhysicalItem = NSMenuItem(title: "Hide When Physical Keyboard Attached", action: #selector(toggleHideWithPhysical), keyEquivalent: "")
+        hideWithPhysicalItem.target = self
+        menu.addItem(hideWithPhysicalItem)
 
         let resetPosItem = NSMenuItem(title: "Reset Keyboard Position", action: #selector(resetPosition), keyEquivalent: "")
         resetPosItem.target = self
         menu.addItem(resetPosItem)
 
         menu.addItem(.separator())
+
+        quickRotateItem = NSMenuItem(title: "Rotate to Portrait (90°)", action: #selector(togglePortraitLandscape), keyEquivalent: "")
+        quickRotateItem.target = self
+        menu.addItem(quickRotateItem)
+
+        let orientationParent = NSMenuItem(title: "Screen Orientation", action: nil, keyEquivalent: "")
+        let orientationMenu = NSMenu(title: "Screen Orientation")
+        for deg in [0, 90, 180, 270] {
+            let item = NSMenuItem(title: DisplayRotator.label(for: deg), action: #selector(selectOrientation(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = deg
+            orientationMenu.addItem(item)
+            rotationItems[deg] = item
+        }
+        orientationParent.submenu = orientationMenu
+        menu.addItem(orientationParent)
+
+        menu.addItem(.separator())
+
+        let lockKbItem = NSMenuItem(title: "Lock Screen Keyboard Settings…", action: #selector(openLockScreenSettings), keyEquivalent: "")
+        lockKbItem.target = self
+        menu.addItem(lockKbItem)
 
         let axItem = NSMenuItem(title: "Open Accessibility Settings…", action: #selector(openAccessibilitySettings), keyEquivalent: "")
         axItem.target = self
@@ -688,8 +1295,17 @@ final class TouchKeyboardController: NSObject, NSApplicationDelegate {
     private func defaultPanelFrame() -> NSRect {
         let screen = NSScreen.main ?? NSScreen.screens.first
         let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
-        let width = min(max(visible.width * 0.84, 720), 1080)
-        let height: CGFloat = 296
+        let isPortrait = visible.height > visible.width
+        let maxW = max(360, visible.width - (isPortrait ? 16 : 24))
+        let width: CGFloat
+        let height: CGFloat
+        if isPortrait {
+            width = min(maxW, 920)
+            height = 316
+        } else {
+            width = min(max(visible.width * 0.84, min(720, maxW)), min(1080, maxW))
+            height = 328
+        }
         let x = visible.midX - width * 0.5
         let y = visible.minY + 12
         return NSRect(x: x, y: y, width: width, height: height)
@@ -723,9 +1339,19 @@ final class TouchKeyboardController: NSObject, NSApplicationDelegate {
         dragBar.onDoubleClick = { [weak self] in
             self?.resetPosition()
         }
+        dragBar.onRotateTap = { [weak self] in
+            self?.togglePortraitLandscape()
+        }
         glassView.addSubview(dragBar)
 
-        rowsContainer = NSView(frame: NSRect(x: 10, y: 10, width: frame.width - 20, height: frame.height - 32))
+        toolsBar = WritingToolsBarView(frame: NSRect(x: 10, y: frame.height - 50, width: frame.width - 20, height: 28))
+        toolsBar.autoresizingMask = [.width, .minYMargin]
+        toolsBar.onAction = { action in
+            WritingToolsEngine.perform(action)
+        }
+        glassView.addSubview(toolsBar)
+
+        rowsContainer = NSView(frame: NSRect(x: 10, y: 10, width: frame.width - 20, height: frame.height - 64))
         rowsContainer.autoresizingMask = [.width, .height]
         glassView.addSubview(rowsContainer)
 
@@ -892,6 +1518,19 @@ final class TouchKeyboardController: NSObject, NSApplicationDelegate {
             name: NSApplication.didChangeScreenParametersNotification,
             object: nil
         )
+        let distCenter = DistributedNotificationCenter.default()
+        distCenter.addObserver(
+            self,
+            selector: #selector(handleScreenLocked),
+            name: NSNotification.Name("com.apple.screenIsLocked"),
+            object: nil
+        )
+        distCenter.addObserver(
+            self,
+            selector: #selector(handleScreenUnlocked),
+            name: NSNotification.Name("com.apple.screenIsUnlocked"),
+            object: nil
+        )
         // Re-check focus right after any tap/click outside our keyboard so re-tapping a text box pops it back up.
         globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseUp]) { [weak self] _ in
             guard let self = self, !self.displayAsleep else { return }
@@ -903,6 +1542,38 @@ final class TouchKeyboardController: NSObject, NSApplicationDelegate {
                     self.manualDismissed = false
                 }
                 self.evaluateFocusState()
+            }
+        }
+        // Hide immediately if the user types on any physical keyboard (USB, Bluetooth, or pogo-pin cover).
+        globalKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
+            guard let self = self, !self.displayAsleep else { return }
+            let tag = event.cgEvent?.getIntegerValueField(.eventSourceUserData) ?? 0
+            if tag == KeySynthesizer.syntheticMagic { return }
+            if self.hideWhenPhysicalKeyboardAttached {
+                self.manualShowOverride = false
+                self.manualDismissed = true
+                if self.panelShown { self.hidePanel() }
+            }
+        }
+    }
+
+    @objc private func handleScreenLocked() {
+        if panelShown { hidePanel() }
+        // Hold 0-degree landscape on Lock Screen so Apple's built-in Accessibility Keyboard stays accurate.
+        let current = DisplayRotator.currentRotation()
+        if current != 0 {
+            savedRotationBeforeLock = current
+            DisplayRotator.setRotation(0)
+        }
+    }
+
+    @objc private func handleScreenUnlocked() {
+        let restore = savedRotationBeforeLock
+        savedRotationBeforeLock = 0
+        if restore != 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                DisplayRotator.setRotation(restore)
+                self?.evaluateFocusState()
             }
         }
     }
@@ -932,13 +1603,16 @@ final class TouchKeyboardController: NSObject, NSApplicationDelegate {
         let target = defaultPanelFrame()
         panel.setFrame(target, display: true)
         rebuildKeys()
+        let trusted = SystemInspector.isAccessibilityTrusted(prompt: false)
+        let physAttached = hideWhenPhysicalKeyboardAttached ? SystemInspector.isPhysicalKeyboardAttached() : false
+        updateStatusMenu(trusted: trusted, physicalAttached: physAttached)
     }
 
     private func evaluateFocusState() {
         guard !displayAsleep else { return }
         let trusted = SystemInspector.isAccessibilityTrusted(prompt: false)
-        let coverAttached = hideWhenCoverAttached ? SystemInspector.isPhysicalKeyboardCoverAttached() : false
-        updateStatusMenu(trusted: trusted, coverAttached: coverAttached)
+        let physAttached = hideWhenPhysicalKeyboardAttached ? SystemInspector.isPhysicalKeyboardAttached() : false
+        updateStatusMenu(trusted: trusted, physicalAttached: physAttached)
 
         if manualShowOverride {
             if !panelShown { showPanel() }
@@ -950,7 +1624,7 @@ final class TouchKeyboardController: NSObject, NSApplicationDelegate {
             return
         }
 
-        if hideWhenCoverAttached && coverAttached {
+        if hideWhenPhysicalKeyboardAttached && physAttached {
             if panelShown { hidePanel() }
             return
         }
@@ -1012,17 +1686,27 @@ final class TouchKeyboardController: NSObject, NSApplicationDelegate {
         })
     }
 
-    private func updateStatusMenu(trusted: Bool, coverAttached: Bool = false) {
+    private func updateStatusMenu(trusted: Bool, physicalAttached: Bool = false) {
         autoPopupItem.state = autoPopupEnabled ? .on : .off
-        hideWithCoverItem.state = hideWhenCoverAttached ? .on : .off
+        hideWithPhysicalItem.state = hideWhenPhysicalKeyboardAttached ? .on : .off
+
+        let rot = DisplayRotator.currentRotation()
+        for (deg, item) in rotationItems {
+            item.state = (deg == rot) ? .on : .off
+        }
+        quickRotateItem.title = (rot == 90 || rot == 270)
+            ? "Rotate to Landscape (0°)"
+            : "Rotate to Portrait (90°)"
+
+        let rotShort = (rot == 90 || rot == 270) ? "Portrait \(rot)°" : "Landscape \(rot)°"
         if !trusted {
-            statusInfoItem.title = "Grant Accessibility Permission to Auto-Popup"
+            statusInfoItem.title = "Grant Accessibility Permission · \(rotShort)"
         } else if !autoPopupEnabled {
-            statusInfoItem.title = "Auto-Popup Off (Manual Mode)"
-        } else if hideWhenCoverAttached && coverAttached {
-            statusInfoItem.title = "Paused (Keyboard Cover Attached)"
+            statusInfoItem.title = "Auto-Popup Off · \(rotShort)"
+        } else if hideWhenPhysicalKeyboardAttached && physicalAttached {
+            statusInfoItem.title = "Paused (Physical Keyboard) · \(rotShort)"
         } else {
-            statusInfoItem.title = "Auto-Popup Active"
+            statusInfoItem.title = "Auto-Popup Active · \(rotShort)"
         }
     }
 
@@ -1045,15 +1729,39 @@ final class TouchKeyboardController: NSObject, NSApplicationDelegate {
         evaluateFocusState()
     }
 
-    @objc private func toggleHideWithCover() {
-        hideWhenCoverAttached.toggle()
+    @objc private func toggleHideWithPhysical() {
+        hideWhenPhysicalKeyboardAttached.toggle()
         evaluateFocusState()
+    }
+
+    @objc private func togglePortraitLandscape() {
+        let cur = DisplayRotator.currentRotation()
+        let next = (cur == 90 || cur == 270) ? 0 : 90
+        savedRotationBeforeLock = 0
+        DisplayRotator.setRotation(next)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+            self?.screenChanged()
+        }
+    }
+
+    @objc private func selectOrientation(_ sender: NSMenuItem) {
+        savedRotationBeforeLock = 0
+        DisplayRotator.setRotation(sender.tag)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+            self?.screenChanged()
+        }
     }
 
     @objc private func resetPosition() {
         customOrigin = nil
         let target = defaultPanelFrame()
         panel.setFrame(target, display: true)
+    }
+
+    @objc private func openLockScreenSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.Lock-Screen-Settings.extension") {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     @objc private func openAccessibilitySettings() {

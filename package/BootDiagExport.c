@@ -1037,6 +1037,22 @@ static int unixnu_pm_settings SYSCTL_HANDLER_ARGS {
   const size_t len = (size_t)n < sizeof text ? (size_t)n : sizeof text - 1;
   return SYSCTL_OUT(req, text, len + 1);
 }
+extern size_t sheng_uvc_report(char *dst, size_t cap) __attribute__((weak_import));
+
+static int unixnu_cam_diag SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&sheng_uvc_report) return ENOTSUP;
+  char text[384];
+  const size_t n = sheng_uvc_report(text, sizeof text);
+  if (!n) return ENOTSUP;
+  const size_t len = n < sizeof text ? n : sizeof text - 1;
+  text[len] = '\0';
+  return SYSCTL_OUT(req, text, len + 1);
+}
+static const char d_cam_diag[] BDE_DC = "Virtual UVC camera controller diagnostics";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_cam_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_cam_diag, "A", d_cam_diag);
+
 extern volatile int32_t native_dpu9_ubwc_mode __attribute__((weak_import));
 extern bool native_dpu_ubwc_ready(void) __attribute__((weak_import));
 

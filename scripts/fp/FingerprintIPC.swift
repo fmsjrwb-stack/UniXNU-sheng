@@ -87,7 +87,7 @@ func fpServe() throws -> Never {
                 var uid: uid_t = 0, gid: gid_t = 0
                 guard getpeereid(client, &uid, &gid) == 0, uid >= 500 else { throw FPIPCError(message: "Local user required") }
                 guard let args = try JSONSerialization.jsonObject(with: fpRead(client)) as? [String], args.count >= 3, args.count <= 7,
-                      ["list","enroll","delete","rename","enable","disable"].contains(args[0]),
+                      ["list","enroll","delete","rename","enable","disable","enable-lockscreen","disable-lockscreen"].contains(args[0]),
                       args[1] == "--request", UUID(uuidString: args[2]) != nil,
                       args.dropFirst(3).allSatisfy({ $0.utf8.count <= 320 }),
                       !args.contains("--uid") else { throw FPIPCError(message: "Invalid request") }
